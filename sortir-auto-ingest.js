@@ -90,6 +90,24 @@ const SORTIR_CYCLE_RETRY_SPACING_MS = 60 * 60 * 1000;
 const CYCLE_CLOSE_RETRY_DELAYS_MS = Object.freeze([2000, 5000, 15000, 30000, 60000]);
 const defaultSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// Liste blanche optionnelle des producteurs d'un tick (pilotes limités). Variable absente =
+// fonctionnement nominal (tous les producteurs). Variable présente = liste de clés séparées par
+// des virgules, validée intégralement AVANT toute lecture ou écriture : vide, entrée vide,
+// format invalide, doublon ou clé inconnue => tick refusé, aucun producteur exécuté.
+const SORTIR_TICK_SOURCES_ENV = "SORTIR_TICK_SOURCES";
+function parseTickSourceAllowlist(raw, knownKeys) {
+  if (raw === undefined || raw === null) return { ok: true, allow: null };
+  const entries = String(raw).split(",").map(s => s.trim());
+  if (entries.every(s => !s)) return { ok: false, error: `${SORTIR_TICK_SOURCES_ENV} présente mais vide` };
+  if (entries.some(s => !s)) return { ok: false, error: `${SORTIR_TICK_SOURCES_ENV} contient une entrée vide` };
+  const malformed = entries.filter(s => !/^[a-z0-9][a-z0-9-]*$/.test(s));
+  if (malformed.length) return { ok: false, error: `${SORTIR_TICK_SOURCES_ENV} contient une clé mal formée` };
+  if (new Set(entries).size !== entries.length) return { ok: false, error: `${SORTIR_TICK_SOURCES_ENV} contient un doublon` };
+  const unknown = entries.filter(s => !knownKeys.has(s));
+  if (unknown.length) return { ok: false, error: `${SORTIR_TICK_SOURCES_ENV} contient une source inconnue : ${unknown.join(", ")}` };
+  return { ok: true, allow: new Set(entries) };
+}
+
 // Verrou local rapide, complété par le verrou atomique partagé scheduler-state.js.
 let inFlight = false;
 
@@ -335,8 +353,17 @@ async function runSortirIngestTickIfDue({
   parisSources = PARIS_SOURCES, fetchParis = fetchAllParisEvents,
   datatourismeMaxTotalPois = DATATOURISME_MAX_TOTAL_POIS_PILOT,
   datatourismeChunkSize = DATATOURISME_CHUNK_SIZE, onBatchSummary = null,
-  closeRetryDelaysMs = CYCLE_CLOSE_RETRY_DELAYS_MS, sleep = defaultSleep
+  closeRetryDelaysMs = CYCLE_CLOSE_RETRY_DELAYS_MS, sleep = defaultSleep,
+  tickSources = process.env[SORTIR_TICK_SOURCES_ENV]
 } = {}) {
+  // Validation de la liste blanche avant tout verrou, toute lecture Supabase et toute collecte.
+  const knownSourceKeys = new Set([...openAgendaSources, ...reunionSources, ...parisSources].map(s => s.key).concat(DATATOURISME_SOURCE_KEY));
+  const allowlist = parseTickSourceAllowlist(tickSources, knownSourceKeys);
+  if (!allowlist.ok) {
+    console.error("[sortir-auto-ingest] Tick refusé :", allowlist.error);
+    return { triggered: false, reason: "invalid source allowlist", error: allowlist.error };
+  }
+  if (allowlist.allow) console.log("[sortir-auto-ingest] Liste blanche active :", [...allowlist.allow].join(","));
   if (inFlight) return { triggered: false, reason: "already running" };
   inFlight = true;
   let schedulerState, locked = false, activeStore, jobs, cycleRun, cycleCreationAttempted = false;
@@ -363,6 +390,14 @@ async function runSortirIngestTickIfDue({
         return { ...outcome, status: statuses.every(s => s === "completed") ? "completed" : "partial",
           stats: outcome.summaries.reduce((a, s) => { for (const k of ["collected", "VALID", "NEEDS_REVIEW", "INVALID", "merged", "toReview"]) a[k] = (a[k] || 0) + (s.stats?.[k] || 0); return a; }, {}) };
       } });
+    if (allowlist.allow) {
+      jobs = jobs.filter(job => allowlist.allow.has(job.source.key));
+      if (!jobs.every(job => allowlist.allow.has(job.source.key))) throw new Error("Liste blanche non respectée");
+      if (!jobs.length) {
+        await schedulerState.release(new Date()); locked = false; inFlight = false;
+        return { triggered: false, reason: "no allowed producer configured" };
+      }
+    }
     const since = cycleDayStart(now).toISOString();
     const pending = [];
     for (const job of jobs) {
@@ -486,6 +521,8 @@ async function runSortirIngestTickIfDue({
 
 module.exports = {
   runSortirIngestTickIfDue,
+  parseTickSourceAllowlist,
+  SORTIR_TICK_SOURCES_ENV,
   REUNION_SOURCES,
   PARIS_SOURCES,
   runParisProducer,
