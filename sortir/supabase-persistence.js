@@ -11,6 +11,20 @@ function assertOpenAgendaAtomicCode() {
   for(const file of ['openagenda-transaction.js','openagenda-batch-persister.js','../migrations/2026-11-28-sortir-openagenda-atomic.sql'])actual.update(fs.readFileSync(path.join(__dirname,file)));
   if(actual.digest('hex')!==OPENAGENDA_ATOMIC_DIGEST)throw new Error('OPENAGENDA_ATOMIC_CODE_MISMATCH');
 }
+// Délai SQL (57014) dépassé pendant sortir_openagenda_prepare : lecture pure, aucune écriture pour ce
+// groupe. Marqué pour permettre un rejeu en deux moitiés ; le commit n'est jamais concerné.
+function prepareTimeoutTagged(store) {
+  return {
+    async getOpenAgendaBatch(request) {
+      try { return await store.getOpenAgendaBatch(request); }
+      catch (error) {
+        if (!request?.probe && (error?.code === '57014' || /statement timeout/i.test(String(error?.message)))) error.openAgendaPrepareTimeout = true;
+        throw error;
+      }
+    },
+    commitOpenAgendaOccurrence: request => store.commitOpenAgendaOccurrence(request),
+  };
+}
 const { sameInterval, matchesLegacyOccurrence, UNSPECIFIED_START } = require("./datatourisme-occurrence-identity");
 const { createClient } = require("@supabase/supabase-js");
 const { validateNormalizedActivity } = require("./activity-validation");
@@ -354,9 +368,29 @@ async function persistSortirIngestionUnlocked({ sources, store, now = new Date()
         }
         entries.push({index,metadata,payloadHash:payloadHash(metadata.canonicalActivityPayload),validation});
       }
-      for(let offset=0;offset<entries.length;offset+=100){
-        const {plans}=await require('./openagenda-transaction').persistPreparedBatch({store,source,sourceRunId:sourceRun.id,ingestionId:ingestion.id,entries:entries.slice(offset,offset+100),startedAt,
-          helpers:{rowToActivity,activityToRow,knownInput:openAgendaKnownInput,reactivationStatus,organizerWarningNonBlocking,quarantineSignal}});
+      // Appels bornés (voir openagenda-batch-plan.js) : occurrences connues par 100, nouvelles par petits
+      // groupes proches dans le temps. Classement par lecture légère ; une erreur de classement ne
+      // coûte que des performances, jamais l'exactitude (le SQL recalcule known/unresolved).
+      const {planOpenAgendaBatches,occurrenceIdentity}=require('./openagenda-batch-plan');
+      const knownSet=new Set();
+      if(typeof store.findOpenAgendaKnownOccurrences==='function'&&entries.length){
+        for(const row of await store.findOpenAgendaKnownOccurrences(source.id,entries.map(e=>e.metadata.sourceOccurrenceKey)))knownSet.add(occurrenceIdentity(row.recordId,row.occurrenceKey));
+      }
+      const isKnown=e=>knownSet.has(occurrenceIdentity(e.metadata.sourceRecordId,e.metadata.sourceOccurrenceKey));
+      const persistSlice=async slice=>{
+        try {
+          return await require('./openagenda-transaction').persistPreparedBatch({store:prepareTimeoutTagged(store),source,sourceRunId:sourceRun.id,ingestionId:ingestion.id,entries:slice,startedAt,
+            helpers:{rowToActivity,activityToRow,knownInput:openAgendaKnownInput,reactivationStatus,organizerWarningNonBlocking,quarantineSignal}});
+        } catch(error){
+          // Seul un délai dépassé pendant la PRÉPARATION (lecture pure, rien n'a été écrit pour ce
+          // groupe) autorise à rejouer en deux moitiés. Toute autre erreur garde sa sémantique.
+          if(!error?.openAgendaPrepareTimeout||slice.length<2)throw error;
+          const half=Math.ceil(slice.length/2),a=await persistSlice(slice.slice(0,half)),b=await persistSlice(slice.slice(half));
+          return {plans:[...a.plans,...b.plans]};
+        }
+      };
+      for(const slice of planOpenAgendaBatches(entries,isKnown)){
+        const {plans}=await persistSlice(slice);
         totals.merged+=plans.filter(p=>p.mode==='match').length;totals.toReview+=plans.filter(p=>p.created&&p.review).length;
       }
     }
@@ -934,6 +968,14 @@ function createSupabaseSortirStore(client) {
       const rows = [];
       for (const chunk of chunkIds(keys, OCCURRENCE_KEY_CHUNK_SIZE)) rows.push(...await one(client.from("sortir_provenances").select("*").eq("source_id", sourceId).in("source_occurrence_key", chunk)));
       return rows;
+    },
+    // Classement léger avant composition des appels OpenAgenda : même règle que le CTE "known" du SQL
+    // (provenance de la source pour cette clé, activité active ou review). Colonnes minimales.
+    async findOpenAgendaKnownOccurrences(sourceId, occurrenceKeys) {
+      const keys = [...new Set(occurrenceKeys)];
+      const rows = [];
+      for (const chunk of chunkIds(keys, OCCURRENCE_KEY_CHUNK_SIZE)) rows.push(...await one(client.from("sortir_provenances").select("source_record_id,source_occurrence_key,activity:sortir_activities(record_status)").eq("source_id", sourceId).in("source_occurrence_key", chunk)));
+      return rows.filter(r => ['active', 'review'].includes(r.activity?.record_status)).map(r => ({ recordId: r.source_record_id, occurrenceKey: r.source_occurrence_key }));
     },
     async findOpenAgendaTimingProvenances(sourceId, timingIds, eventIds = []) {
       const result = new Map();

@@ -11,6 +11,7 @@ class MemoryStore {
   async updateSourceRun(id, row) { Object.assign(this.sourceRuns.find((x) => x.id === id), row); }
   async findProvenance(sourceId, recordId, occurrenceKey) { return this.provenances.find((x) => x.source_id === sourceId && (x.source_record_id || "") === (recordId || "") && x.source_occurrence_key === occurrenceKey) || null; }
   async findProvenancesBatch(sourceId, occurrenceKeys) { const keys = new Set(occurrenceKeys); return this.provenances.filter((x) => x.source_id === sourceId && keys.has(x.source_occurrence_key)); }
+  async findOpenAgendaKnownOccurrences(sourceId, occurrenceKeys) { const keys = new Set(occurrenceKeys); return this.provenances.filter((x) => x.source_id === sourceId && keys.has(x.source_occurrence_key) && ['active', 'review'].includes(this.activities.find((a) => a.id === x.activity_id)?.record_status)).map((x) => ({ recordId: x.source_record_id, occurrenceKey: x.source_occurrence_key })); }
   async findOpenAgendaTimingProvenances(sourceId, timingIds, eventIds = []) {
     const ids = new Set(timingIds), activities = new Set(this.externalIds.filter(e => e.source_id === sourceId && e.system === 'openagenda-timing' && ids.has(e.value)).map(e => e.activity_id));
     const result = [];
