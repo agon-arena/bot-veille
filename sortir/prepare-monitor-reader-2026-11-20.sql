@@ -23,7 +23,10 @@ BEGIN
    AND c.relkind IN ('r','p','v','m','f') AND
    (has_table_privilege('sortir_monitor_reader',c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') OR
     has_any_column_privilege('sortir_monitor_reader',c.oid,'INSERT,UPDATE,REFERENCES') OR
-    (has_any_column_privilege('sortir_monitor_reader',c.oid,'SELECT') AND
+    -- A SELECT grant is usable only with USAGE on its schema.
+    -- Keep all write-grant checks above unconditional, even on inaccessible schemas.
+    (has_schema_privilege('sortir_monitor_reader',n.oid,'USAGE') AND
+     has_any_column_privilege('sortir_monitor_reader',c.oid,'SELECT') AND
      NOT(n.nspname='public' AND c.relname IN ('sortir_ingestion_runs','sortir_source_runs'))))) THEN
   RAISE EXCEPTION 'Monitoring role has unexpected table rights';
  END IF;

@@ -18,21 +18,22 @@ test('aucune poursuite de tranche après anomalie, checkpoint ambigu ou intégri
 });
 test('l’échéance est inchangée lors du passage à une autre tranche',()=>{const c={executionDeadline:now,continueToEnd:true,scope:{batches:101,promotions:10100}},s={verified:Array.from({length:100},successful),pending:null,segmentStart:0};assert.throws(()=>P.advanceSegment(s,c,100,now),{code:'TIME_LIMIT'});assert.equal(s.segmentStart,0);});
 test('le mode habituel reste limité à 100 lots, sans poursuite implicite',()=>{const s={verified:Array.from({length:100},successful)};assert.equal(P.advanceSegment(s,config,100,now),false);assert.throws(()=>P.guard(s,config,100,now),{code:'AUTHORIZATION_LIMIT'});});
-test('reliquat scellé réel : 199 lots, 19595 promotions, début 007/2 et aucun lot supérieur à 100',()=>{
- const fs=require('fs'),path=require('path'),b=S.loadBundle(path.join(__dirname,'recovery-data/2026-11-02-national/plans-index.json')),state=JSON.parse(fs.readFileSync(path.join(__dirname,'recovery-data/2026-11-05-authorized-007-1-GEDUdn/state.json'))),anchors=new Map(state.anchors),c={continueToEnd:true,scope:{batches:199,promotions:19595}};
+const {archivedBundleForBudgetTests}=require('./test-helpers/archived-bundle-fixture');
+test('archive immuable refusée par le writer ; budget historique 199 lots / 19595 reste vérifiable hors exécution',()=>{
+ const fs=require('fs'),path=require('path'),b=archivedBundleForBudgetTests(),state=JSON.parse(fs.readFileSync(path.join(__dirname,'recovery-data/2026-11-05-authorized-007-1-GEDUdn/state.json'))),anchors=new Map(state.anchors),c={continueToEnd:true,scope:{batches:199,promotions:19595}};
  const list=P.runTargets(b,anchors,c);assert.equal(list.length,199);assert.equal(list.reduce((n,t)=>n+t.entries,0),19595);assert.deepEqual(list[0],{group:'007',batchNumber:1,entries:100});assert.equal(list.at(-1).group,'012');assert(list.every(t=>t.entries<=100));
  const policy={...config,...c},progress={verified:[],pending:null,segmentStart:0,segments:[{startIndex:0}]};
  for(const target of list){P.advanceSegment(progress,policy,target.entries,now);P.guard(progress,policy,target.entries,now);progress.verified.push({...successful(),entries:target.entries});}
  assert.equal(progress.verified.length,199);assert.equal(progress.segments.length,2);assert.equal(progress.segmentStart,100);assert.equal(progress.verified.reduce((n,b)=>n+b.entries,0),19595);assert.throws(()=>P.guard(progress,policy,1,now),{code:'AUTHORIZATION_LIMIT'});
  assert.throws(()=>P.runTargets(b,anchors,{...c,scope:{batches:200,promotions:19595}}),{code:'AUTHORIZATION_LIMIT'});
 });
-test('configuration de reprise : ancrages existants, comptes et prochain lot vérifiés localement',()=>{
+test('ancienne configuration de reprise refusée même correctement scellée : codeHash historique incompatible',()=>{
  const fs=require('fs'),os=require('os'),path=require('path'),W=require('./organizer-review-writer'),A=require('./autonomous-historical-recovery');
- const previous=JSON.parse(fs.readFileSync(path.join(__dirname,'recovery-data/2026-11-05-authorized-007-1-GEDUdn/state.json'))),b=S.loadBundle(path.join(__dirname,'recovery-data/2026-11-02-national/plans-index.json'));
+ const previous=JSON.parse(fs.readFileSync(path.join(__dirname,'recovery-data/2026-11-05-authorized-007-1-GEDUdn/state.json'))),b=archivedBundleForBudgetTests();
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mnoria-anchor-test-')),file=path.join(dir,'config.json');
  const good={runDir:dir,started:now,executionDeadline:Math.min(now+18*3600000,Date.parse(S.DEADLINE)),limits:P.LIMITS,manifestHash:S.MANIFEST_SHA256,initialCheckpoints:86,initialAcquired:8237,initialAnchors:previous.anchors,expectedNext:{group:'007',batchNumber:1,planHash:b.plans[6].plan.planHash},continueToEnd:true,stopOnAnyError:true,scope:{batches:199,promotions:19595}};
  const write=body=>fs.writeFileSync(file,JSON.stringify({...body,seal:W.hash(body)}));
- try{write(good);assert.equal(A.configAt(file).initialCheckpoints,86);
+ try{write(good);assert.throws(()=>A.configAt(file),/Exact current plan authorization required/);
   for(const patch of [{initialAcquired:8238},{expectedNext:{...good.expectedNext,batchNumber:0}},{scope:{batches:199,promotions:19594}},{initialAnchors:previous.anchors.slice(1)}]){write({...good,...patch});assert.throws(()=>A.configAt(file));}
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });

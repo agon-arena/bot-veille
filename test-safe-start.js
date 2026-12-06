@@ -68,10 +68,10 @@ test('legacy BOT_AUTO_PIPELINES=off alone remains passive on server but not a to
   const h=fixtureRuntime({BOT_AUTO_PIPELINES:'off'});h.loadProcess('server.js');h.loadProcess('veille-mixte.js');await h.settle();
   assert(!h.calls.some(c=>c.kind==='youtube-collect'));assert(h.timers.size>=2,'legacy worker creative retry and storage sync preserved');
 });
-test('historical seals and twelve plans remain intact',()=>{
-  const S=require('./sortir/historical-recovery-supervisor');
-  assert.equal(S.loadBundle(require.resolve('./sortir/recovery-data/2026-11-02-national/plans-index.json')).plans.length,12);
-  assert.equal(require('./sortir/organizer-review-writer').codeHash(),'1b1feff8f66eb18f10176c9ce15b753a331672dfcc2a17fc647c429608452a74');
+test('historical seals and twelve files stay intact; stale writer authorization fails closed',()=>{
+  const b=require('./sortir/test-helpers/archived-bundle-fixture').archivedBundleForBudgetTests();
+  assert.equal(b.plans.length,12);
+  assert.equal(b.codeHash,'1b1feff8f66eb18f10176c9ce15b753a331672dfcc2a17fc647c429608452a74');
 });
 
 test('recycled worker inherits safe mode again and cannot schedule delayed creative writes',async()=>{

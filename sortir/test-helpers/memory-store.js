@@ -11,7 +11,50 @@ class MemoryStore {
   async updateSourceRun(id, row) { Object.assign(this.sourceRuns.find((x) => x.id === id), row); }
   async findProvenance(sourceId, recordId, occurrenceKey) { return this.provenances.find((x) => x.source_id === sourceId && (x.source_record_id || "") === (recordId || "") && x.source_occurrence_key === occurrenceKey) || null; }
   async findProvenancesBatch(sourceId, occurrenceKeys) { const keys = new Set(occurrenceKeys); return this.provenances.filter((x) => x.source_id === sourceId && keys.has(x.source_occurrence_key)); }
+  async findOpenAgendaTimingProvenances(sourceId, timingIds, eventIds = []) {
+    const ids = new Set(timingIds), activities = new Set(this.externalIds.filter(e => e.source_id === sourceId && e.system === 'openagenda-timing' && ids.has(e.value)).map(e => e.activity_id));
+    const result = [];
+    for (const p of this.provenances.filter(p => p.source_id === sourceId && activities.has(p.activity_id))) {
+      const knownEvents = this.externalIds.filter(e => e.activity_id === p.activity_id && e.system === 'openagenda-event').map(e => e.value);
+      if (eventIds.length && knownEvents.length && !eventIds.some(id => knownEvents.includes(id))) continue;
+      if (!p.source_payload?.timing) throw new Error('OPENAGENDA_IDENTITY_UNPROVEN: code agrégé sans correspondance source');
+      if (ids.has(String(p.source_payload.timing.id))) result.push(p);
+    }
+    return result;
+  }
   hydrate(row) { return { ...row, provenances: this.provenances.filter((p) => p.activity_id === row.id).map((p) => ({ ...p, source: this.sources.find((s) => s.id === p.source_id) })), external_ids: this.externalIds.filter((id) => id.activity_id === row.id) }; }
+  async loadOpenAgendaContext({ sourceId, occurrenceKey, timingIds, at }) {
+    const known = new Set(this.provenances.filter(p => p.source_id === sourceId && (p.source_occurrence_key === occurrenceKey || timingIds.includes(String(p.source_payload?.timing?.id)))).map(p => p.activity_id));
+    for (const e of this.externalIds) if (e.source_id === sourceId && e.system === 'openagenda-timing' && timingIds.includes(e.value)) known.add(e.activity_id);
+    const activities = this.activities.filter(a => known.has(a.id) || ['active','review'].includes(a.record_status) && Math.abs(Date.parse(a.starts_at)-Date.parse(at)) <= 43200000).map(a => this.hydrate(a));
+    const ids = new Set(activities.map(a => a.id)), decisions = this.decisions.filter(d => ids.has(d.left_activity_id) || ids.has(d.right_activity_id));
+    const context = structuredClone({activities,decisions});
+    return {...context,token:require('crypto').createHash('sha256').update(JSON.stringify(context)).digest('hex')};
+  }
+  async commitOpenAgendaOccurrence(r) {
+    const saved = this.items.find(i => i.diagnostics?.openagendaOperation === r.operation);
+    if (saved) {
+      if (saved.diagnostics.openagendaRequestHash !== r.requestHash) throw Error('OPENAGENDA_REPLAY_CONFLICT');
+      const provenance=this.provenances.find(p=>p.id===saved.provenance_id);return {activity:await this.getActivity(provenance.activity_id),provenance,replayed:true,effect:saved.diagnostics.openagendaEffect};
+    }
+    const current = await this.loadOpenAgendaContext(r);
+    if (current.token !== r.contextToken) throw Object.assign(Error('OPENAGENDA_CONCURRENT_CHANGE'),{code:'40001'});
+    const backup = structuredClone({activities:this.activities,provenances:this.provenances,externalIds:this.externalIds,items:this.items,decisions:this.decisions,payloadWrites:this.payloadWrites,seq:this.seq});
+    try {
+      const prior=this.activities.find(a=>a.id===r.row.id);
+      const effect={activityId:r.row.id,created:r.mode==='create',updated:r.mode!=='create'&&require('../supabase-persistence').stableJson(prior)!==require('../supabase-persistence').stableJson(r.row)};
+      if (r.mode === 'create') await this.createActivity(r.row); else await this.updateActivity(r.row.id,r.row);
+      if (r.mode === 'known') {const patch={...r.provenance};if(JSON.stringify(this.provenances.find(p=>p.id===patch.id).source_payload)===JSON.stringify(patch.source_payload))delete patch.source_payload;await this.updateProvenance(r.provenance.id,patch);} else await this.createProvenanceIdempotent(r.provenance);
+      await this.upsertExternalIds(r.row.id,r.sourceId,r.externalIds);
+      for (const d of r.decisions) await this.insertDedupDecision(d);
+      await this.insertCollectionItem({...r.observation,diagnostics:{...r.observation.diagnostics,openagendaEffect:effect}});
+      return {activity:await this.getActivity(r.row.id),provenance:this.provenances.find(p=>p.id===r.provenance.id),created:r.created,replayed:false,effect};
+    } catch(error) {Object.assign(this,backup);throw error;}
+  }
+  async applyOpenAgendaDisappearances(args) {
+    const backup=structuredClone({activities:this.activities,provenances:this.provenances});
+    try {await this.applyDisappearances(args);} catch(error) {Object.assign(this,backup);throw error;}
+  }
   async getActivity(id) { const row = this.activities.find((x) => x.id === id); if (!row) throw new Error("activité absente"); return this.hydrate(row); }
   async getActivitiesBatch(ids) { const set = new Set(ids); return this.activities.filter((x) => set.has(x.id)).map((x) => this.hydrate(x)); }
   async listCandidateActivitiesInRange(startIso, endIso) { const start = Date.parse(startIso), end = Date.parse(endIso); return this.activities.filter((x) => ["active", "review"].includes(x.record_status) && Date.parse(x.starts_at) >= start && Date.parse(x.starts_at) <= end).map((x) => this.hydrate(x)); }

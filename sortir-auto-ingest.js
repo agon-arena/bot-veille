@@ -266,6 +266,12 @@ function measuredStore(store) {
     if (typeof fn !== "function") return fn;
     return async (...args) => {
       const result = await fn.apply(target, args);
+      if (key === 'commitOpenAgendaOccurrence') {
+        for (const {effect} of result.results || [result]) if (effect) {
+          if (effect.created) created.add(effect.activityId);
+          else if (effect.updated) updated.add(effect.activityId);
+        }
+      }
       if (key === "createActivity") created.add(result.id);
       if (key === "createActivitiesBatch") for (const row of result) created.add(row.id);
       if (key === "updateActivity" || key === "markActivityMerged") updated.add(args[0]);

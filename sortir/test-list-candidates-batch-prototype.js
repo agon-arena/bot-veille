@@ -106,8 +106,8 @@ const SETUP_ITEMS = [
 
 // --- Lot mesuré (ordre déterministe) ---
 
-// 1) MATCH avec un candidat PRÉEXISTANT (même source, même externalId, 30 min plus tard).
-const item1_matchExisting = item(a({
+// 1) DISTINCT : même événement OpenAgenda, mais autre séance 30 minutes plus tard.
+const item1_distinctSession = item(a({
   title: "Festival des Lumières", startsAt: "2026-11-10T18:30:00.000Z", endsAt: "2026-11-10T20:30:00.000Z",
   city: "Senlis", venueName: "Place du marché", latitude: 49.2, longitude: 2.58,
   organizers: [{ name: "Mairie de Senlis" }],
@@ -115,8 +115,7 @@ const item1_matchExisting = item(a({
   externalIds: [{ system: "openagenda-event", value: "festival-lumieres" }]
 }), "item1");
 
-// 2) + 3) MATCH INTRA-LOT (ville Lyon) : item3 doit matcher l'activité que item2 vient de créer
-//    PLUS TÔT dans ce même lot — jamais vue en base avant le lot.
+// 2) + 3) DISTINCT INTRA-LOT : le créneau de 10h15 ne doit pas absorber celui de 10h00.
 const item2_newDistinctForNow = item(a({
   title: "Marché de Noël", startsAt: "2026-11-15T10:00:00.000Z", endsAt: "2026-11-15T20:00:00.000Z",
   city: "Lyon", venueName: "Place Bellecour", latitude: 45.76, longitude: 4.83,
@@ -124,7 +123,7 @@ const item2_newDistinctForNow = item(a({
   provenances: [{ sourceType: "api", sourceName: "oa", sourceUrl: "https://oa.example/api", originalEventUrl: "https://oa.example/e/item2", externalId: "marche-noel-lyon", fetchedAt: NOW.toISOString() }],
   externalIds: [{ system: "openagenda-event", value: "marche-noel-lyon" }]
 }), "item2");
-const item3_matchesItem2 = item(a({
+const item3_distinctFromItem2 = item(a({
   title: "Marché de Noël", startsAt: "2026-11-15T10:15:00.000Z", endsAt: "2026-11-15T20:15:00.000Z",
   city: "Lyon", venueName: "Place Bellecour", latitude: 45.76, longitude: 4.83,
   organizers: [{ name: "Ville de Lyon" }],
@@ -160,7 +159,7 @@ const item6_distinct = item(a({
 }), "item6");
 
 // 7) Frontière ±12h — À L'INTÉRIEUR (11h59 après boundaryCandidate, même externalId/source) :
-//    doit toujours être trouvée candidate → MATCH.
+//    peut être trouvée candidate, mais reste DISTINCT (autre occurrence OpenAgenda).
 const item7_boundaryInside = item(a({
   title: "Salon du Livre", startsAt: "2026-12-01T23:59:00.000Z", endsAt: "2026-12-02T05:59:00.000Z",
   city: "Nantes", venueName: "Parc des expositions", latitude: 47.22, longitude: -1.55,
@@ -188,7 +187,7 @@ const item9_interSourceMatch = item(a({
   externalIds: [{ system: "mobilizon", value: "mz-event-1" }]
 }), "item9");
 
-const OA_RESULTS = [item1_matchExisting, item2_newDistinctForNow, item3_matchesItem2, item4_reviewBase, item5_reviewsAgainstItem4, item6_distinct, item7_boundaryInside, item8_boundaryOutside];
+const OA_RESULTS = [item1_distinctSession, item2_newDistinctForNow, item3_distinctFromItem2, item4_reviewBase, item5_reviewsAgainstItem4, item6_distinct, item7_boundaryInside, item8_boundaryOutside];
 const MZ_RESULTS = [item9_interSourceMatch];
 
 async function runSetup(store) {
@@ -218,20 +217,20 @@ function decisionsSnapshot(store) {
 }
 
 (async () => {
-  const store = new MemoryStore();
+  require('./test-helpers/atomic-fixture').atomicFixture(MemoryStore); const store = new MemoryStore();
 
   await runSetup(store);
   const result = await runMeasuredLot(store);
 
-  await test("Décisions attendues sur le lot piégeux (MATCH préexistant, intra-lot, frontières, inter-sources)", async () => {
+  await test("Décisions attendues : séances OpenAgenda distinctes, MATCH inter-sources inchangé", async () => {
     assert.strictEqual(result.status, "completed");
-    assert.strictEqual(result.stats.merged, 4, "item1->existing1, item3->item2(intra-lot), item7->boundaryCandidate(frontière ±12h), item9->existingForInterSource(inter-sources) : 4 MATCH attendus");
+    assert.strictEqual(result.stats.merged, 1, "seul item9 rejoint la même occurrence ; item1, item3 et item7 ont des horaires distincts");
     assert(store.decisions.some(d => d.decision === "REVIEW"), "item5 doit produire une décision REVIEW contre item4");
   });
 
-  await test("MATCH intra-lot (item2 puis item3, jamais vus en base avant ce lot)", async () => {
+  await test("Horaires OpenAgenda intra-lot : item2 et item3 restent distincts", async () => {
     const lyon = store.activities.filter(a2 => a2.city === "Lyon");
-    assert.strictEqual(lyon.filter(a2 => a2.record_status === "active").length, 1, "item2+item3 fusionnés en une seule activité active");
+    assert.strictEqual(lyon.filter(a2 => a2.record_status === "active").length, 2, "deux horaires structurés, deux activités actives");
   });
 
   await test("REVIEW intra-lot (item4/item5) : deux activités séparées, une décision REVIEW les relie", async () => {
@@ -246,10 +245,10 @@ function decisionsSnapshot(store) {
     assert.strictEqual(bordeaux[0].record_status, "active");
   });
 
-  await test("Frontières ±12h — à l'intérieur (11h59) matche, à l'extérieur (12h01) reste DISTINCT", async () => {
+  await test("Frontières ±12h : un autre horaire OpenAgenda reste DISTINCT des deux côtés", async () => {
     const salon = store.activities.filter(a2 => a2.title === "Salon du Livre");
     const actives = salon.filter(a2 => a2.record_status === "active");
-    assert.strictEqual(actives.length, 2, "boundaryCandidate+item7 fusionnés (1 activité active) + item8 resté séparé (1 activité active) = 2 activités 'Salon du Livre' actives");
+    assert.strictEqual(actives.length, 3, "les trois horaires du Salon du Livre restent trois occurrences actives");
   });
 
   await test("Inter-sources — le MATCH mz/oa (via contenu, pas via identité partagée) relie bien les deux provenances à UNE activité", async () => {

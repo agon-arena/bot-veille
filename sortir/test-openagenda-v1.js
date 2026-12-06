@@ -139,7 +139,7 @@ test("réserves éditoriales réellement review après revalidation et au replay
   assert.equal(db.activities[0].record_status, "review");
   assert.equal(db.activities.length, 1);
 });
-test("longue série persistée avec l'enveloppe existante en lots, sans écritures unitaires de création", async () => {
+test("longue série découpée en tranches, une transaction complète par occurrence", async () => {
   const { createOpenAgendaBatchPersister } = require("./openagenda-batch-persister");
   const db = new MemoryStore();
   const begin = Date.parse("2026-11-01T00:00:00Z");
@@ -149,25 +149,25 @@ test("longue série persistée avec l'enveloppe existante en lots, sans écritur
   await persist(source("series", results));
   assert.equal(db.activities.length, 250);
   assert.equal(db.provenances.length, 250);
-  assert.equal(persist.stats.requests["1_activities"], 3);
-  assert.equal(persist.stats.requests["3_provenances"], 3);
-  assert.ok(persist.stats.maxRows <= 100);
+  assert.equal(persist.stats.atomicRequests, 250);
+  assert.equal(persist.stats.batches, 3);
+  assert.ok(db.items.length === 250);
   await persist(source("series", results));
   assert.equal(db.activities.length, 250);
   assert.equal(db.provenances.length, 250);
-  assert.equal(persist.stats.requests["1_activities"], 3);
+  assert.equal(persist.stats.atomicRequests, 500);
 });
 test("échec de lot : arrêt avant la tranche suivante et aucune publication du staging", async () => {
   const { createOpenAgendaBatchPersister } = require("./openagenda-batch-persister");
   const db = new MemoryStore();
   let calls = 0;
-  db.createProvenancesBatch = async () => { calls++; throw new Error("panne simulée"); };
+  db.commitOpenAgendaOccurrence = async () => { calls++; throw new Error("panne simulée"); };
   const begin = Date.parse("2026-11-01T00:00:00Z");
   const timings = Array.from({length:101},(_,i)=>timing(new Date(begin+i*86400000).toISOString(),new Date(begin+i*86400000+3600000).toISOString()));
   const persist = createOpenAgendaBatchPersister({store:db,now:NOW});
   await assert.rejects(persist(source("fail",convertOpenAgendaJsonEvent(event({timings}),options))),/incomplète/);
-  assert.equal(calls,1);
-  assert.equal(db.activities.length,100);
+  assert.equal(calls,100);
+  assert.equal(db.activities.length,0);
   assert.equal(db.activities.some(a=>a.record_status==="active"),false);
 });
 test("un même événement garde ses séances du matin/après-midi malgré UID et URL partagés", async () => {

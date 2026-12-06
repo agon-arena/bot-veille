@@ -116,6 +116,26 @@ function distinctNamedDatatourismeVisits(leftInput, rightInput) {
   return { left: left.name, right: right.name };
 }
 
+// Event identity is shared by every occurrence; it never establishes a session.
+function openAgendaEventIds(activity) {
+  const ids = new Set();
+  for (const id of activity.externalIds || []) {
+    if (id.system === 'openagenda-event') ids.add(String(id.value));
+    const occurrence = id.system === 'openagenda-occurrence' && String(id.value).match(/^openagenda:([^:]+):/);
+    const legacy = id.system === 'ical' && String(id.value).match(/^(\d+)\/\/\d{8}T\d{6}Z$/);
+    if (occurrence) ids.add(occurrence[1]);
+    if (legacy) ids.add(legacy[1]);
+  }
+  return ids;
+}
+function isOpenAgendaActivity(activity) {
+  return (activity.externalIds || []).some(id => String(id.system).startsWith('openagenda-')) ||
+    (activity.provenances || []).some(p => [p.sourceUrl, p.originalEventUrl].some(value => {
+      if (typeof value !== 'string' || !value.toLowerCase().includes('openagenda.com')) return false;
+      try { return /(^|\.)openagenda\.com$/i.test(new URL(value).hostname); } catch (_) { return false; }
+    }));
+}
+
 function compareActivities(leftInput, rightInput) {
   const a = normalizeActivity(leftInput);
   const b = normalizeActivity(rightInput);
@@ -150,11 +170,19 @@ function compareActivities(leftInput, rightInput) {
   // Un UID OpenAgenda identifie un événement, pas sa séance. Deux créneaux structurés
   // différents du même événement ne fusionnent jamais sur leur UID/URL partagés.
   // Le chemin de provenance connue traite les corrections d'une occurrence existante.
-  const openAgendaEventIds = new Set(a.externalIds.filter(id => id.system === "openagenda-event").map(id => id.value));
-  const sameOpenAgendaEvent = b.externalIds.some(id => id.system === "openagenda-event" && openAgendaEventIds.has(id.value));
-  if (sameOpenAgendaEvent && [...a.externalIds, ...b.externalIds].some(id => id.system === "openagenda-occurrence") && !sameInterval(a, b)) {
-    signals.push({ type: "openagenda_occurrence_conflict", value: true });
-    return { algorithmVersion: ALGORITHM_VERSION, decision: DECISIONS.DISTINCT, signals };
+  const oaIds = openAgendaEventIds(a);
+  const sameOpenAgendaEvent = [...openAgendaEventIds(b)].some(id => oaIds.has(id));
+  if ((isOpenAgendaActivity(a) || isOpenAgendaActivity(b)) && (sameOpenAgendaEvent || identitySignal)) {
+    if (aStart !== null && bStart !== null && aStart !== bStart) {
+      signals.push({ type: "openagenda_occurrence_conflict", value: true });
+      return { algorithmVersion: ALGORITHM_VERSION, decision: DECISIONS.DISTINCT, signals };
+    }
+    if (!sameInterval(a, b)) {
+      // Same start with discrepant/unknown ends is not proof of two sessions.
+      // Only the guarded known-provenance path can accept a source correction.
+      signals.push({ type: "openagenda_interval_review", value: true });
+      return { algorithmVersion: ALGORITHM_VERSION, decision: DECISIONS.REVIEW, signals };
+    }
   }
 
   const datatourismePoiIds = new Set(a.externalIds.filter(id => id.system === "datatourisme-poi").map(id => id.value));
@@ -322,4 +350,4 @@ function mergeActivities(leftInput, rightInput) {
   return { algorithmVersion: ALGORITHM_VERSION, decision: DECISIONS.MATCH, comparison, conflicts: conflictFields, activity };
 }
 
-module.exports = { distinctNamedDatatourismeVisits, ALGORITHM_VERSION, DECISIONS, normalizedText, canonicalUrl, tokenSimilarity, compareActivities, mergeActivities };
+module.exports = { openAgendaEventIds, isOpenAgendaActivity, distinctNamedDatatourismeVisits, ALGORITHM_VERSION, DECISIONS, normalizedText, canonicalUrl, tokenSimilarity, compareActivities, mergeActivities };

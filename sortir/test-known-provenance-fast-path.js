@@ -1,3 +1,4 @@
+// Generic persistence regression: Mobilizon retains this REST/batch contract; OpenAgenda uses the separately tested atomic contract.
 "use strict";
 
 // Teste le fast-path des occurrences connues et inchangées (provenance.payload_hash ===
@@ -25,7 +26,7 @@ function item(source, overrides = {}, metadata = {}) {
   const activity = baseActivity(source, overrides);
   return { activity, sourceRecordId: metadata.sourceRecordId || activity.provenances[0].externalId, sourceOccurrenceKey: metadata.sourceOccurrenceKey || `${activity.provenances[0].externalId}@${activity.startsAt}` };
 }
-function sourceDescriptor(key, results) { return { key, connectorType: key === "oa" ? "openagenda_json" : key === "mz" ? "mobilizon" : "paris_data", baseUrl: `https://${key}.example/api`, results }; }
+function sourceDescriptor(key, results) { return { key, connectorType: key === "oa" ? "mobilizon" : key === "mz" ? "mobilizon" : "paris_data", baseUrl: `https://${key}.example/api`, results }; }
 const day = (n) => new Date(`2026-11-${String(n).padStart(2, "0")}T12:00:00Z`);
 
 class MemoryStore {
@@ -133,7 +134,7 @@ async function ingest(store, sources, date = day(1)) { return persistSortirInges
   await test("F — ancien hash compact : premier passage complet puis fast-path dès le deuxième passage", async () => {
     const db = new MemoryStore();
     const activity = baseActivity("oa");
-    const source = await db.ensureSource({ key: "oa", connectorType: "openagenda_json", baseUrl: "https://oa.example/api" });
+    const source = await db.ensureSource({ key: "oa", connectorType: "mobilizon", baseUrl: "https://oa.example/api" });
     const seededActivity = await db.createActivity({ title: activity.title, description: activity.description, starts_at: activity.startsAt, ends_at: activity.endsAt, timezone: activity.timezone, lifecycle_status: activity.lifecycleStatus, location_type: activity.locationType, venue_name: activity.venueName, address: activity.address, postal_code: activity.postalCode, city: activity.city, country: activity.country, latitude: activity.latitude, longitude: activity.longitude, online_url: activity.onlineUrl, booking_url: activity.bookingUrl, admission_type: activity.admissionType, organizers: activity.organizers, category: activity.category, subcategory: activity.subcategory, tags: activity.tags, image_url: activity.imageUrl, confidence: activity.confidence, field_confidence: activity.fieldConfidence, evidence: activity.evidence, record_status: "active" });
     const ancienHashCompact = payloadHash({ title: activity.title, startsAt: activity.startsAt, endsAt: activity.endsAt, lifecycleStatus: activity.lifecycleStatus, venueName: activity.venueName, city: activity.city, bookingUrl: activity.bookingUrl, admissionType: activity.admissionType });
     db.provenances.push({ id: db.id("prov"), activity_id: seededActivity.id, source_id: source.id, source_record_id: "oa-1", source_occurrence_key: "oa-1@2026-11-01T19:00:00.000Z", original_event_url: "https://oa.example/events/oa-1", payload_hash: ancienHashCompact, source_payload: { title: activity.title, version: 1 }, first_seen_at: day(1).toISOString(), last_seen_at: day(1).toISOString(), active: true });

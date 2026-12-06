@@ -40,3 +40,59 @@ test('provisioning refuses PUBLIC schema creation and sequence permissions',asyn
   const db=await fixture();try{await db.exec(grant);await assert.rejects(db.exec(SQL),/unexpected schema or sequence rights/);await db.exec('ROLLBACK');}finally{await db.close();}
  }
 });
+
+
+test('PUBLIC SELECT on extension views without schema USAGE is not an exploitable read',async()=>{
+ const db=await fixture();try{
+  await db.exec(`CREATE SCHEMA extensions;
+   CREATE VIEW extensions.pg_stat_statements AS SELECT 'fixture'::text AS query;
+   CREATE VIEW extensions.pg_stat_statements_info AS SELECT 0 AS dealloc;
+   GRANT SELECT ON extensions.pg_stat_statements,extensions.pg_stat_statements_info TO PUBLIC;
+   CREATE ROLE existing_reader NOLOGIN;
+   GRANT USAGE ON SCHEMA public TO existing_reader;
+   GRANT SELECT(id) ON sortir_ingestion_runs TO existing_reader;
+   CREATE POLICY existing_run_reader ON sortir_ingestion_runs FOR SELECT TO existing_reader USING(true);`);
+  const beforeAcl=(await db.query("SELECT c.relname,c.relacl::text,n.nspacl::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='extensions' ORDER BY c.relname")).rows;
+  const beforePolicies=(await db.query("SELECT policyname,roles,cmd,qual FROM pg_policies WHERE policyname='existing_run_reader'")).rows;
+  const beforeRights=(await db.query("SELECT has_column_privilege('existing_reader','sortir_ingestion_runs','id','SELECT') AS id_read,has_column_privilege('existing_reader','sortir_ingestion_runs','status','SELECT') AS status_read,has_table_privilege('existing_reader','sortir_ingestion_runs','UPDATE') AS writes")).rows;
+  await db.exec(committed());
+  assert.deepEqual((await db.query("SELECT c.relname,c.relacl::text,n.nspacl::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='extensions' ORDER BY c.relname")).rows,beforeAcl);
+  assert.deepEqual((await db.query("SELECT policyname,roles,cmd,qual FROM pg_policies WHERE policyname='existing_run_reader'")).rows,beforePolicies);
+  assert.deepEqual((await db.query("SELECT has_column_privilege('existing_reader','sortir_ingestion_runs','id','SELECT') AS id_read,has_column_privilege('existing_reader','sortir_ingestion_runs','status','SELECT') AS status_read,has_table_privilege('existing_reader','sortir_ingestion_runs','UPDATE') AS writes")).rows,beforeRights);
+  const rights=(await db.query("SELECT has_table_privilege('sortir_monitor_reader','extensions.pg_stat_statements','SELECT') AS object_select,has_schema_privilege('sortir_monitor_reader','extensions','USAGE') AS schema_usage")).rows[0];
+  assert.deepEqual(rights,{object_select:true,schema_usage:false});
+  await db.exec('SET SESSION AUTHORIZATION authenticator; SET ROLE sortir_monitor_reader');
+  assert.equal((await db.query('SELECT id,status FROM public.sortir_ingestion_runs')).rows.length,1);
+  for(const q of ['SELECT * FROM extensions.pg_stat_statements','SELECT * FROM extensions.pg_stat_statements_info'])await assert.rejects(db.query(q),/permission denied for schema extensions/);
+  await assert.rejects(db.exec('ALTER ROLE sortir_monitor_reader BYPASSRLS'));
+ }finally{await db.close();}
+});
+
+test('PUBLIC SELECT plus schema USAGE is a real excess and provisioning rolls back',async()=>{
+ const db=await fixture();try{
+  await db.exec(`CREATE SCHEMA extensions;CREATE VIEW extensions.pg_stat_statements AS SELECT 1 AS calls;
+   GRANT SELECT ON extensions.pg_stat_statements TO PUBLIC;GRANT USAGE ON SCHEMA extensions TO PUBLIC;`);
+  await assert.rejects(db.exec(SQL),/unexpected table rights/);await db.exec('ROLLBACK');
+  assert.equal((await db.query("SELECT count(*)::int AS n FROM pg_roles WHERE rolname='sortir_monitor_reader'")).rows[0].n,0);
+  assert.equal((await db.query("SELECT count(*)::int AS n FROM pg_policies WHERE policyname='sortir_monitor_read'")).rows[0].n,0);
+ }finally{await db.close();}
+});
+
+test('effective inherited SELECT and schema USAGE are detected rather than inspecting only direct ACLs',async()=>{
+ const db=await fixture();try{
+  await db.exec(`CREATE SCHEMA extensions;CREATE VIEW extensions.extra_view AS SELECT 1 AS fixture;
+   CREATE ROLE excess_reader NOLOGIN;GRANT USAGE ON SCHEMA extensions TO excess_reader;
+   GRANT SELECT ON extensions.extra_view TO excess_reader;`);
+  // Inject a hypothetical inherited grant only in this in-memory test copy.
+  const inherited=SQL.replace('DO $check$','GRANT excess_reader TO sortir_monitor_reader WITH INHERIT TRUE;\nDO $check$');
+  await assert.rejects(db.exec(inherited),/unexpected table rights/);await db.exec('ROLLBACK');
+ }finally{await db.close();}
+});
+
+test('inaccessible schema never makes a PUBLIC write grant acceptable',async()=>{
+ const db=await fixture();try{
+  await db.exec(`CREATE SCHEMA extensions;CREATE TABLE extensions.extra_table(id int);
+   GRANT UPDATE(id) ON extensions.extra_table TO PUBLIC;`);
+  await assert.rejects(db.exec(SQL),/unexpected table rights/);await db.exec('ROLLBACK');
+ }finally{await db.close();}
+});

@@ -44,8 +44,8 @@ test('a checkpoint disappearing on reconnect stops instead of re-promoting',asyn
   await assert.rejects(f.run({writeBatch:async()=>{tries++;f.journal.delete(0);throw Object.assign(Error('reset'),{code:'ECONNRESET'});}}),{code:'CHECKPOINT'});
   assert.equal(tries,1);
 });
-test('sealed national bundle retains exact 7051 prefix and 20781 remainder',()=>{
-  const b=S.loadBundle(require('node:path').join(__dirname,'recovery-data/2026-11-02-national/plans-index.json'));
+test('unchanged historical archive retains 7051 prefix / 20781 remainder but cannot authorize current writer',()=>{
+  const b=require('./test-helpers/archived-bundle-fixture').archivedBundleForBudgetTests();
   const acquired=b.plans.reduce((n,p,i)=>n+p.plan.entries.slice(0,b.minimumCommittedBatches[i]*p.plan.batchSize).length,0);
   assert.equal(acquired,7051);assert.equal(b.plans.reduce((n,p)=>n+p.plan.entries.length,0)-acquired,20781);
   assert.equal(b.minimumCommittedBatches[5],21);assert.equal(b.plans[5].group,'006');

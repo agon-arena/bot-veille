@@ -28,7 +28,7 @@ test("corpus réel : cinq producteurs, six candidats, 227 actives et 309 en revu
   const before={activities:db.activities.length,provenances:db.provenances.length,ids:db.externalIds.length,payloadWrites:db.payloadWrites};
   for(const source of sources)await persist(source);
   assert.deepEqual({activities:db.activities.length,provenances:db.provenances.length,ids:db.externalIds.length,payloadWrites:db.payloadWrites},before);
-  assert.equal(persist.stats.requests["1_activities"],10);
+  assert.equal(persist.stats.atomicRequests,1072);
   persist.purgeCandidateCache();
   assert.equal(persist.candidateCache.rows.size,0);
 });

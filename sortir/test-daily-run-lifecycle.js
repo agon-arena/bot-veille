@@ -103,8 +103,8 @@ test('failed count is retryable next cycle without double activity or provenance
   assert.equal((await h.tick({ ...extra, now: new Date(now.getTime() + 120 * 60000) })).reason, 'already run recently');
 });
 test('lost business INSERT response prevents further business writes and automatic replay', async () => {
-  const h = setup(), create = h.db.createActivity.bind(h.db); let inserts = 0;
-  h.db.createActivity = async row => { inserts++; await create(row); throw Error('fetch failed'); };
+  const h = setup(), commit = h.db.commitOpenAgendaOccurrence.bind(h.db); let inserts = 0;
+  h.db.commitOpenAgendaOccurrence = async request => { inserts++; await commit(request); throw Error('fetch failed'); };
   const t = await h.tick({ fetchEvents: async () => ({ results: [item(), item()], fetchedCount: 2 }) }), r = await t.workPromise;
   assert.equal(r.operatorActionRequired, true); assert.equal(inserts, 1); assert.equal(h.db.activities.length, 1);
   assert.equal(h.db.ingestions.find(r => r.id === LOCK_ID).status, 'running');

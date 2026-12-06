@@ -1,3 +1,4 @@
+// Generic persistence regression: Mobilizon retains this REST/batch contract; OpenAgenda uses the separately tested atomic contract.
 "use strict";
 
 // Teste le batching de sortir_collection_items pour le chemin des NOUVELLES occurrences
@@ -37,7 +38,7 @@ function freshItem(uid, i, overrides = {}) {
 // rowToActivity() reconstruit provenances[].sourceUrl depuis sortir_sources.base_url (pas
 // depuis la valeur brute stockée), donc un écart ferait échouer provenanceCompatible() et
 // masquerait les vrais MATCH (piège déjà rencontré lors de l'audit précédent).
-function sourceDescriptor(results) { return { key: "oa", connectorType: "openagenda_json", baseUrl: "https://oa.example/api", results }; }
+function sourceDescriptor(results) { return { key: "oa", connectorType: "mobilizon", baseUrl: "https://oa.example/api", results }; }
 const day = (n) => new Date(`2026-11-${String(n).padStart(2, "0")}T12:00:00Z`);
 
 class MemoryStore {

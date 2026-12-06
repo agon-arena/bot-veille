@@ -1,3 +1,4 @@
+// Generic persistence regression: Mobilizon retains this REST/batch contract; OpenAgenda uses the separately tested atomic contract.
 "use strict";
 
 // Teste le batching des ÉCRITURES du cas ultra-fréquent (occurrence connue, hash identique,
@@ -27,7 +28,7 @@ function item(source, overrides = {}, metadata = {}) {
   const activity = baseActivity(source, overrides);
   return { activity, sourceRecordId: metadata.sourceRecordId === undefined ? activity.provenances[0].externalId : metadata.sourceRecordId, sourceOccurrenceKey: metadata.sourceOccurrenceKey || `${activity.provenances[0].externalId}@${activity.startsAt}` };
 }
-function sourceDescriptor(key, results) { return { key, connectorType: key === "oa" ? "openagenda_json" : key === "mz" ? "mobilizon" : "paris_data", baseUrl: `https://${key}.example/api`, results }; }
+function sourceDescriptor(key, results) { return { key, connectorType: key === "oa" ? "mobilizon" : key === "mz" ? "mobilizon" : "paris_data", baseUrl: `https://${key}.example/api`, results }; }
 const day = (n) => new Date(`2026-11-${String(n).padStart(2, "0")}T12:00:00Z`);
 const BASE_INSTANT = Date.parse("2026-11-01T19:00:00.000Z");
 // Chaque item à plus de 12h du précédent : garantit 0 MATCH/REVIEW accidentel entre les N

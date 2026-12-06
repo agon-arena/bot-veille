@@ -2,7 +2,7 @@
 // Daily scheduler only. Do not change the sealed historical persister or its codeHash.
 const { safeMessage, isTransientStoreError, retryTransient } = require('./scheduler-cycle-status');
 const TERMINAL = new Set(['completed', 'partial', 'failed']);
-const READ_METHOD = /^(get|find|list|scan|count)/;
+const READ_METHOD = /^(get|find|list|scan|count)|^loadOpenAgendaContext$/;
 // Pure reads safe to replay on a transient failure. countFinalActivities() runs after all business
 // writes; PostgREST cut it at statement_timeout=8s right after heavy write bursts (10/11 and 23/11,
 // HTTP 500 in 8.2 s, normally ~50 ms). Replaying it never repeats a write; a persistent failure still

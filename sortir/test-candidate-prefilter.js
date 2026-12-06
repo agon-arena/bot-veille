@@ -13,7 +13,7 @@ global.fetch = async () => { throw new Error("Réseau réel interdit"); };
 // Générateur déterministe (mulberry32) : corpus reproductible.
 function prng(seed) { return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 const BASE = Date.parse("2026-11-20T18:00:00.000Z");
-const SOURCES = [{ key: "oa", connector_type: "openagenda_json", base_url: "https://oa.example/api" }, { key: "mz", connector_type: "mobilizon", base_url: "https://mz.example/api" }];
+const SOURCES = [{ key: "oa", connector_type: "mobilizon", base_url: "https://oa.example/api" }, { key: "mz", connector_type: "mobilizon", base_url: "https://mz.example/api" }];
 const POINTS = [[49.2071, 2.5866], [48.9362, 2.3574], [-20.8823, 55.4504], [45.764, 4.8357]];
 
 function randomActivity(r) {
@@ -97,7 +97,7 @@ test("cible DATAtourisme inter-POI : aucun préfiltre (repli sur le chargement c
 function seedStore(r) {
   const store = new MemoryStore();
   const ids = { oa: "src-oa", mz: "src-mz" };
-  store.sources.push({ id: ids.oa, key: "oa", connector_type: "openagenda_json", base_url: "https://oa.example/api" }, { id: ids.mz, key: "mz", connector_type: "mobilizon", base_url: "https://mz.example/api" });
+  store.sources.push({ id: ids.oa, key: "oa", connector_type: "mobilizon", base_url: "https://oa.example/api" }, { id: ids.mz, key: "mz", connector_type: "mobilizon", base_url: "https://mz.example/api" });
   for (let i = 0; i < 2500; i++) {
     // 2 000 activités « ailleurs en France » (bruit national) et 500 du même voisinage.
     const a = randomActivity(r), id = `seed-${String(i).padStart(5, "0")}`;
@@ -112,7 +112,7 @@ function seedStore(r) {
   return store;
 }
 function batch(r) {
-  return [{ key: "oa", connectorType: "openagenda_json", baseUrl: "https://oa.example/api",
+  return [{ key: "oa", connectorType: "mobilizon", baseUrl: "https://oa.example/api",
     results: Array.from({ length: 80 }, (_, i) => { const { _source, ...a } = randomActivity(r); return { activity: { ...a, provenances: [{ ...a.provenances[0], sourceName: "oa", sourceUrl: "https://oa.example/api" }] }, sourceRecordId: `new-${i}`, sourceOccurrenceKey: `new-${i}@${a.startsAt}` }; }) }];
 }
 const snapshot = store => JSON.stringify({
@@ -123,7 +123,7 @@ const snapshot = store => JSON.stringify({
   items: store.items.map(i => [i.activity_id, i.validation_status])
 });
 
-test("ingestion OpenAgenda : état final identique, candidats relus en entier réduits", async () => {
+test("ingestion générique : état final identique, candidats relus en entier réduits", async () => {
   const run = async withScan => {
     const store = seedStore(prng(7)), loaded = { full: 0, range: 0 };
     if (!withScan) store.scanCandidateKeysInRange = undefined;

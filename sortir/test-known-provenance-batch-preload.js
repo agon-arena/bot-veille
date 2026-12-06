@@ -1,3 +1,4 @@
+// Generic persistence regression: Mobilizon retains this REST/batch contract; OpenAgenda uses the separately tested atomic contract.
 "use strict";
 
 // Teste le préchargement par lot des LECTURES (findProvenance/getActivity) pour les
@@ -27,7 +28,7 @@ function item(source, overrides = {}, metadata = {}) {
   const activity = baseActivity(source, overrides);
   return { activity, sourceRecordId: metadata.sourceRecordId === undefined ? activity.provenances[0].externalId : metadata.sourceRecordId, sourceOccurrenceKey: metadata.sourceOccurrenceKey || `${activity.provenances[0].externalId}@${activity.startsAt}` };
 }
-function sourceDescriptor(key, results) { return { key, connectorType: key === "oa" ? "openagenda_json" : key === "mz" ? "mobilizon" : "paris_data", baseUrl: `https://${key}.example/api`, results }; }
+function sourceDescriptor(key, results) { return { key, connectorType: key === "oa" ? "mobilizon" : key === "mz" ? "mobilizon" : "paris_data", baseUrl: `https://${key}.example/api`, results }; }
 const day = (n) => new Date(`2026-11-${String(n).padStart(2, "0")}T12:00:00Z`);
 
 class MemoryStore {
@@ -123,7 +124,7 @@ function manyKnownItems(n, { offsetDays = 0 } = {}) {
 
   await test("C — activité partagée, deux occurrences du même lot : la seconde voit l'état mis à jour par la première, pas la photo de début de run", async () => {
     const db = new MemoryStore();
-    const source = await db.ensureSource({ key: "oa", connectorType: "openagenda_json", baseUrl: "https://oa.example/api" });
+    const source = await db.ensureSource({ key: "oa", connectorType: "mobilizon", baseUrl: "https://oa.example/api" });
     const activity = await db.createActivity({ title: "Ancien titre", description: "Ancienne description", starts_at: "2026-11-01T19:00:00.000Z", ends_at: "2026-11-01T21:00:00.000Z", timezone: "Europe/Paris", lifecycle_status: "scheduled", location_type: "physical", venue_name: "Théâtre municipal", address: "1 rue de Paris", postal_code: "75001", city: "Paris", country: "FR", latitude: 48.8566, longitude: 2.3522, online_url: null, booking_url: null, admission_type: "unknown", organizers: [], category: null, subcategory: null, tags: [], image_url: null, confidence: 0.9, field_confidence: {}, evidence: [], record_status: "active" });
     // Deux occurrences distinctes (clés différentes) de la même source, déjà liées à LA MÊME activité.
     db.provenances.push({ id: db.id("prov"), activity_id: activity.id, source_id: source.id, source_record_id: "oa-A", source_occurrence_key: "oa-A@2026-11-01T19:00:00.000Z", original_event_url: "https://oa.example/events/oa-A", payload_hash: "hash-perime-A", source_payload: {}, last_seen_at: day(1).toISOString(), active: true });
@@ -186,7 +187,7 @@ function manyKnownItems(n, { offsetDays = 0 } = {}) {
 
   await test("H — contrainte source_record_id : deux provenances partageant la même clé d'occurrence mais un source_record_id différent ne sont jamais confondues", async () => {
     const db = new MemoryStore();
-    const source = await db.ensureSource({ key: "oa", connectorType: "openagenda_json", baseUrl: "https://oa.example/api" });
+    const source = await db.ensureSource({ key: "oa", connectorType: "mobilizon", baseUrl: "https://oa.example/api" });
     const activityX = await db.createActivity({ title: "Activité X", starts_at: "2026-11-01T19:00:00.000Z", ends_at: null, timezone: null, lifecycle_status: "scheduled", location_type: "physical", venue_name: null, address: null, postal_code: null, city: null, country: null, latitude: null, longitude: null, online_url: null, booking_url: null, admission_type: "unknown", organizers: [], category: null, subcategory: null, tags: [], image_url: null, confidence: 0.9, field_confidence: {}, evidence: [], record_status: "active" });
     const activityY = await db.createActivity({ title: "Activité Y", starts_at: "2026-11-01T19:00:00.000Z", ends_at: null, timezone: null, lifecycle_status: "scheduled", location_type: "physical", venue_name: null, address: null, postal_code: null, city: null, country: null, latitude: null, longitude: null, online_url: null, booking_url: null, admission_type: "unknown", organizers: [], category: null, subcategory: null, tags: [], image_url: null, confidence: 0.9, field_confidence: {}, evidence: [], record_status: "active" });
     const SHARED_KEY = "cle-partagee@2026-11-01T19:00:00.000Z";

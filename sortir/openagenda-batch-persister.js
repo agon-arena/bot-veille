@@ -1,18 +1,22 @@
 "use strict";
 const { persistSortirIngestion } = require("./supabase-persistence");
-const { createWriteBehindStore } = require("./write-behind-store");
 const { CompactCandidateCache } = require("./compact-candidate-cache");
 
-// Adaptateur partagé par le pilote et le scheduler. Réutilise les mêmes décisions et la même
-// enveloppe d'écritures groupées que le pipeline existant ; aucun client n'est créé ici.
+// Adaptateur partagé par le pilote et le scheduler : décisions existantes, transactions
+// complètes par occurrence ; aucun client n'est créé ici.
 // Les tranches/deltas ne certifient pas la couverture d'une source : pas de disparition.
 function createOpenAgendaBatchPersister({ store, now, batchSize = 100 }) {
   if (!store || now == null || !Number.isFinite(+new Date(now))) throw new Error("Store et instant explicites obligatoires");
   if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 100) throw new Error("Taille de tranche OpenAgenda invalide");
-  for (const method of ["createActivitiesBatch", "createProvenancesBatch", "upsertExternalIdsBatch", "flipActivitiesBatch", "insertDedupDecisionsBatch"]) {
+  for (const method of ["loadOpenAgendaContext", "commitOpenAgendaOccurrence", "applyOpenAgendaDisappearances"]) {
     if (typeof store[method] !== "function") throw new Error(`Primitive groupée obligatoire : ${method}`);
   }
-  const target = createWriteBehindStore(store);
+  const stats = { atomicRequests: 0, batches: 0 };
+  const target = new Proxy(store, { get(inner,key) {
+    const value=inner[key];
+    if(key==='commitOpenAgendaOccurrence')return async request=>{stats.atomicRequests++;return value.call(inner,request);};
+    return typeof value==='function'?value.bind(inner):value;
+  }});
   const candidateCache = new CompactCandidateCache();
   const persist = async ({ key, baseUrl, results }) => {
     if (!key || !baseUrl) throw new Error("Identité de source OpenAgenda obligatoire");
@@ -22,7 +26,7 @@ function createOpenAgendaBatchPersister({ store, now, batchSize = 100 }) {
       if (!batch.length) return;
       const result = await persistSortirIngestion({ store: target, now: new Date(now), reconcileDisappearances: false, candidateCache,
         sources: [{ key, baseUrl, connectorType: "openagenda_json", results: batch }] });
-      outcomes.push(result);
+      outcomes.push(result); stats.batches++;
       if (result.status !== "completed") throw new Error("Tranche OpenAgenda incomplète : arrêt et rejeu nécessaires");
       batch = [];
     }
@@ -35,7 +39,7 @@ function createOpenAgendaBatchPersister({ store, now, batchSize = 100 }) {
       throw error;
     }
   };
-  persist.stats = target.writeBehindStats;
+  persist.stats = stats;
   persist.candidateCache = candidateCache;
   persist.purgeCandidateCache = () => candidateCache.purge();
   return persist;

@@ -1,10 +1,20 @@
 "use strict";
 
 const crypto = require("crypto");
+
+// Bind the new atomic implementation to this module, already included in the historical codeHash.
+// Updating any of these files requires an explicit digest update, hence a new sealed codeHash.
+const OPENAGENDA_ATOMIC_DIGEST = 'dfd145e2421c02fd213a4b3c5baa245effc2269179bc5f24e34028013546c134';
+function assertOpenAgendaAtomicCode() {
+  const fs=require('fs'),path=require('path');
+  const actual=crypto.createHash('sha256');
+  for(const file of ['openagenda-transaction.js','openagenda-batch-persister.js','../migrations/2026-11-28-sortir-openagenda-atomic.sql'])actual.update(fs.readFileSync(path.join(__dirname,file)));
+  if(actual.digest('hex')!==OPENAGENDA_ATOMIC_DIGEST)throw new Error('OPENAGENDA_ATOMIC_CODE_MISMATCH');
+}
 const { sameInterval, matchesLegacyOccurrence, UNSPECIFIED_START } = require("./datatourisme-occurrence-identity");
 const { createClient } = require("@supabase/supabase-js");
 const { validateNormalizedActivity } = require("./activity-validation");
-const { ALGORITHM_VERSION, DECISIONS, compareActivities, mergeActivities, canonicalUrl, normalizedText } = require("./activity-deduplication");
+const { ALGORITHM_VERSION, DECISIONS, compareActivities, mergeActivities, canonicalUrl, normalizedText, openAgendaEventIds } = require("./activity-deduplication");
 const { ORCHESTRATOR_VERSION } = require("./ingestion-orchestrator");
 const { TemporalCandidateView } = require("./temporal-candidate-cache");
 const { createCandidatePrefilter } = require("./candidate-prefilter");
@@ -124,6 +134,49 @@ function canonicalActivityPayload(activity) {
     evidence: sortedByKey(activity.evidence, (item) => `${item.field}\u0000${item.sourceValue || ""}\u0000${item.excerpt || ""}`)
   };
 }
+function openAgendaStoredInterval(provenance) {
+  const payload = provenance.source_payload || {};
+  const timing = payload.timing;
+  const value = payload.normalized || payload;
+  const start = timing?.begin || value.startsAt || String(provenance.source_occurrence_key || '').split('@').pop();
+  if (!Number.isFinite(Date.parse(start))) return null;
+  return { startsAt: start, endsAt: timing ? timing.end ?? null : value.endsAt ?? null,
+    endKnown: Boolean(timing) || Object.prototype.hasOwnProperty.call(value, 'endsAt') };
+}
+function openAgendaKnownInput(existing, provenance, incoming) {
+  const scalar = { startsAt: existing.starts_at, endsAt: existing.ends_at };
+  const linked = [...(existing.provenances || [])];
+  if (!linked.some(p => p.id === provenance.id)) linked.push(provenance);
+  for (const p of linked) {
+    const oa = p.id === provenance.id || /^openagenda:/.test(p.source_record_id || '') ||
+      /^(openagenda_json|openagenda_ical)$/.test(p.source?.connector_type || '');
+    const previous = oa && openAgendaStoredInterval(p);
+    if (previous && (Date.parse(previous.startsAt) !== Date.parse(scalar.startsAt) ||
+      previous.endKnown && !sameInterval(previous, scalar)))
+      throw new Error('OPENAGENDA_OCCURRENCE_INCONSISTENT: provenance connue mal rattachée ; réparation séparée requise');
+  }
+  const previous = openAgendaStoredInterval(provenance);
+  if (!previous && !sameInterval(scalar, incoming))
+    throw new Error('OPENAGENDA_IDENTITY_UNPROVEN: intervalle source historique absent');
+  const oldTiming = provenance.source_payload?.timing?.id;
+  const incomingTimings = incoming.externalIds.filter(e => e.system === 'openagenda-timing').map(e => e.value);
+  if (oldTiming && incomingTimings.length && !incomingTimings.includes(String(oldTiming)))
+    throw new Error('OPENAGENDA_IDENTITY_CONFLICT: identifiant de séance différent pour une clé connue');
+  if (Date.parse(scalar.startsAt) !== Date.parse(incoming.startsAt) &&
+      (!oldTiming || !incomingTimings.includes(String(oldTiming))))
+    throw new Error('OPENAGENDA_IDENTITY_UNPROVEN: déplacement sans identifiant de séance attesté');
+  if (!sameInterval(scalar, incoming)) {
+    for (const p of existing.provenances || []) {
+      if (p.id === provenance.id) continue;
+      const other = openAgendaStoredInterval(p);
+      if (!other || !sameInterval(other, incoming))
+        throw new Error('OPENAGENDA_SOURCE_CONFLICT: correction horaire non confirmée par les autres provenances');
+    }
+  }
+  // Identity was proved above. Reuse the existing merge for every non-time field.
+  return { ...rowToActivity(existing), startsAt: incoming.startsAt, endsAt: incoming.endsAt, timezone: incoming.timezone };
+}
+
 function sourceMetadata(item, source) {
   const activity = item.activity;
   const provenance = activity.provenances[0] || {};
@@ -276,6 +329,37 @@ async function persistSortirIngestionUnlocked({ sources, store, now = new Date()
     sourceRun = await store.createSourceRun({ ingestion_run_id: ingestion.id, source_id: source.id, status: "running", started_at: startedAt });
     if (descriptor.error) { sourceStatus = "failed"; errors.push(errorText(descriptor.error)); }
     else if (!Array.isArray(descriptor.results)) { sourceStatus = "failed"; errors.push("Résultats source absents ou invalides."); }
+    else if (['openagenda_json','openagenda_ical'].includes(descriptor.connectorType) && typeof store.getOpenAgendaBatch === 'function') {
+      assertOpenAgendaAtomicCode();
+      candidateCache?.clear();
+      if (!temporal) candidateIndex.clear(); // Later descriptors must reload the state committed by OA.
+      const entries=[], keys=new Map(),timings=new Map();
+      // Validate the entire descriptor before any occurrence business write.
+      for(let index=0;index<descriptor.results.length;index++){
+        const input=descriptor.results[index],wrapped=input&&typeof input==='object'&&('activity' in input||'error' in input);
+        if(wrapped&&input.error)throw new Error(errorText(input.error));
+        const validation=validateNormalizedActivity(wrapped?input.activity:input);
+        counts.collected++;totals.collected++;counts[validation.status]++;totals[validation.status]++;
+        if(validation.status==='INVALID'){
+          await store.insertCollectionItem({source_run_id:sourceRun.id,validation_status:'INVALID',diagnostics:{errors:validation.errors,warnings:validation.warnings,sourceIndex:index}});continue;
+        }
+        const metadata=sourceMetadata({...(wrapped?input:{}),activity:validation.activity},source);
+        const key=provenanceMapKey(metadata.sourceRecordId,metadata.sourceOccurrenceKey),prior=keys.get(key);
+        if(prior&&!sameInterval(prior,validation.activity))throw Error('OPENAGENDA_SOURCE_CONFLICT: deux intervalles pour une même clé');
+        keys.set(key,validation.activity);
+        for(const id of validation.activity.externalIds.filter(e=>e.system==='openagenda-timing')){
+          const code=[...openAgendaEventIds(validation.activity)].sort().join('|')+':'+id.value,previous=timings.get(code);
+          if(previous&&!sameInterval(previous,validation.activity))throw Error('OPENAGENDA_IDENTITY_CONFLICT: code de séance réutilisé dans le lot');
+          timings.set(code,validation.activity);
+        }
+        entries.push({index,metadata,payloadHash:payloadHash(metadata.canonicalActivityPayload),validation});
+      }
+      for(let offset=0;offset<entries.length;offset+=100){
+        const {plans}=await require('./openagenda-transaction').persistPreparedBatch({store,source,sourceRunId:sourceRun.id,ingestionId:ingestion.id,entries:entries.slice(offset,offset+100),startedAt,
+          helpers:{rowToActivity,activityToRow,knownInput:openAgendaKnownInput,reactivationStatus,organizerWarningNonBlocking,quarantineSignal}});
+        totals.merged+=plans.filter(p=>p.mode==='match').length;totals.toReview+=plans.filter(p=>p.created&&p.review).length;
+      }
+    }
     else {
       // Préchargement par lot des LECTURES seules (findProvenance/getActivity), avant la boucle
       // qui écrit : un aller-retour "en trop" ici (validation déjà pure/sans effet de bord,
@@ -293,6 +377,7 @@ async function persistSortirIngestionUnlocked({ sources, store, now = new Date()
       const preloadActivityByMapKey = new Map();
       const legacyDatatourismeItems = [];
       const datatourismeOccurrences = [];
+      const openAgendaOccurrences = [];
       for (const connectorResult of descriptor.results) {
         try {
           const wrapped = connectorResult && typeof connectorResult === "object" && ("activity" in connectorResult || "error" in connectorResult);
@@ -303,6 +388,8 @@ async function persistSortirIngestionUnlocked({ sources, store, now = new Date()
           const item = { ...(wrapped ? connectorResult : {}), activity: validation.activity };
           const itemMetadata = sourceMetadata(item, source);
           preloadOccurrenceKeys.add(itemMetadata.sourceOccurrenceKey);
+          if (descriptor.connectorType === 'openagenda_json' || descriptor.connectorType === 'openagenda_ical')
+            openAgendaOccurrences.push({ metadata: itemMetadata, activity: validation.activity });
           if (descriptor.connectorType === "datatourisme" && itemMetadata.sourceOccurrenceKey.startsWith("datatourisme:")) {
             datatourismeOccurrences.push({ metadata: itemMetadata, activity: validation.activity });
           }
@@ -315,12 +402,60 @@ async function persistSortirIngestionUnlocked({ sources, store, now = new Date()
         } catch (_) { /* erreur de préparation : re-détectée et comptabilisée dans la boucle principale */ }
       }
       const preloadedProvenances = await store.findProvenancesBatch(source.id, [...preloadOccurrenceKeys]);
+      // Resolve a changed start only by a source-scoped, explicitly retained timing.id.
+      // No lookup by hour proximity, event UID alone or aggregated timing-code order.
+      const exactKeys = new Set(preloadedProvenances.map(p => provenanceMapKey(p.source_record_id, p.source_occurrence_key)));
+      const missingTimingIds = [...new Set(openAgendaOccurrences.filter(x => !exactKeys.has(provenanceMapKey(x.metadata.sourceRecordId, x.metadata.sourceOccurrenceKey)))
+        .flatMap(x => x.activity.externalIds.filter(e => e.system === 'openagenda-timing').map(e => e.value)))];
+      const timingProvenances = missingTimingIds.length && typeof store.findOpenAgendaTimingProvenances === 'function'
+        ? await store.findOpenAgendaTimingProvenances(source.id, missingTimingIds, [...new Set(openAgendaOccurrences.flatMap(x => [...openAgendaEventIds(x.activity)]))]) : [];
+      for (const p of timingProvenances) if (!preloadedProvenances.some(x => x.id === p.id)) preloadedProvenances.push(p);
       const repairRelinks = new Map();
       const provenanceMap = new Map(preloadedProvenances.map((row) => [provenanceMapKey(row.source_record_id, row.source_occurrence_key), row]));
       const preloadActivityIds = [...new Set(preloadedProvenances.map((row) => row.activity_id))];
       const preloadedActivities = await store.getActivitiesBatch(preloadActivityIds);
       const activityMap = new Map(preloadedActivities.map((row) => [row.id, row]));
       if (temporal) for (const id of preloadActivityIds) candidateCache.dirty.add(id);
+      const openAgendaKeyUpdates = new Map();
+      const batchKeys = new Map(), batchTimings = new Map();
+      for (const entry of openAgendaOccurrences) {
+        const key = provenanceMapKey(entry.metadata.sourceRecordId, entry.metadata.sourceOccurrenceKey);
+        const previous = batchKeys.get(key);
+        if (previous && !sameInterval(previous.activity, entry.activity)) throw new Error('OPENAGENDA_SOURCE_CONFLICT: deux intervalles pour une même clé');
+        batchKeys.set(key, entry);
+        for (const e of entry.activity.externalIds.filter(e => e.system === 'openagenda-timing')) {
+          const identity = [...openAgendaEventIds(entry.activity)].sort().join('|') + ':' + e.value;
+          const other = batchTimings.get(identity);
+          if (other && !sameInterval(other.activity, entry.activity)) throw new Error('OPENAGENDA_IDENTITY_CONFLICT: code de séance réutilisé dans le lot');
+          batchTimings.set(identity, entry);
+        }
+      }
+      for (const {metadata, activity} of openAgendaOccurrences) {
+        const key = provenanceMapKey(metadata.sourceRecordId, metadata.sourceOccurrenceKey);
+        let known = provenanceMap.get(key);
+        if (!known) {
+          const ids = new Set(activity.externalIds.filter(e => e.system === 'openagenda-timing').map(e => e.value));
+          const events = openAgendaEventIds(activity);
+          const matches = timingProvenances.filter(p => {
+            const payload = p.source_payload || {};
+            return ids.has(String(payload.timing?.id)) && events.has(String(payload.eventUid));
+          });
+          if (matches.length > 1) throw new Error('OPENAGENDA_IDENTITY_CONFLICT: plusieurs provenances pour le même code');
+          if (matches.length === 1) {
+            known = matches[0];
+            const oldKey = provenanceMapKey(known.source_record_id, known.source_occurrence_key);
+            if (batchKeys.has(oldKey) && oldKey !== key) throw new Error('OPENAGENDA_IDENTITY_CONFLICT: ancienne et nouvelle occurrence présentes simultanément');
+            provenanceMap.set(key, known);
+            openAgendaKeyUpdates.set(key, {source_record_id: metadata.sourceRecordId, source_occurrence_key: metadata.sourceOccurrenceKey});
+          }
+        }
+        if (known) {
+          const existing = activityMap.get(known.activity_id);
+          if (!existing) throw new Error('OPENAGENDA_OCCURRENCE_INCONSISTENT: activité absente');
+          openAgendaKnownInput(existing, known, activity); // Before any occurrence business write, including fast-path.
+        }
+      }
+
       for (const { metadata, endsAt } of legacyDatatourismeItems) {
         const key = provenanceMapKey(metadata.sourceRecordId, metadata.sourceOccurrenceKey);
         if (provenanceMap.has(key)) continue;
@@ -425,6 +560,32 @@ async function persistSortirIngestionUnlocked({ sources, store, now = new Date()
           // preloadActivityIds est construit à partir exactement des mêmes provenances.
           let provenance = provenanceMap.get(provenanceMapKey(metadata.sourceRecordId, metadata.sourceOccurrenceKey)) || null;
           let activityId;
+          if (descriptor.connectorType === 'openagenda_json' || descriptor.connectorType === 'openagenda_ical') {
+            assertOpenAgendaAtomicCode();
+            if (typeof store.loadOpenAgendaContext !== 'function' || typeof store.commitOpenAgendaOccurrence !== 'function')
+              throw new Error('OPENAGENDA_ATOMIC_STORE_REQUIRED: aucun repli REST');
+            let committed, plan;
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const context = await store.loadOpenAgendaContext({ sourceId: source.id, occurrenceKey: metadata.sourceOccurrenceKey,
+                timingIds: validation.activity.externalIds.filter(e => e.system === 'openagenda-timing').map(e => e.value), at: validation.activity.startsAt });
+              plan = require('./openagenda-transaction').planOccurrence({ context, source, sourceRunId: sourceRun.id, ingestionId: ingestion.id,
+                index, metadata, payloadHash: hash, validation, startedAt,
+                helpers: { rowToActivity, activityToRow, knownInput: openAgendaKnownInput, reactivationStatus, organizerWarningNonBlocking, quarantineSignal } });
+              try { committed = await store.commitOpenAgendaOccurrence(plan); break; }
+              catch (error) {
+                if (attempt === 2 || !['40001','ECONNRESET','ETIMEDOUT','FETCH_ERROR'].includes(error.code)) throw error;
+              }
+            }
+            // Refresh only after a confirmed commit; a lost read response cannot expose a partial write.
+            const updated = await store.getActivity(committed.activity.id);
+            provenance = committed.provenance;
+            provenanceMap.set(provenanceMapKey(metadata.sourceRecordId, metadata.sourceOccurrenceKey), provenance);
+            activityMap.set(updated.id, updated);
+            setCandidateIndexEntry(updated, updated.provenances, updated.external_ids);
+            if (plan.mode === 'match') totals.merged += 1;
+            if (plan.created && plan.review) totals.toReview += 1;
+            continue;
+          }
           if (provenance) {
             const existing = activityMap.get(provenance.activity_id);
             if (!existing) throw new Error("Activité préchargée introuvable (incohérence interne du préchargement par lot).");
@@ -481,15 +642,22 @@ async function persistSortirIngestionUnlocked({ sources, store, now = new Date()
               }
               continue;
             } else {
-              const merged = mergeActivities(rowToActivity(existing), validation.activity).activity;
-              await store.updateProvenance(provenance.id, { last_seen_at: startedAt, active: true, last_seen_run_id: sourceRun.id, payload_hash: hash, source_payload: metadata.sourcePayload });
+              const isOpenAgenda = descriptor.connectorType === 'openagenda_json' || descriptor.connectorType === 'openagenda_ical';
+              const mergeInput = isOpenAgenda ? openAgendaKnownInput(existing, provenance, validation.activity) : rowToActivity(existing);
+              const merged = mergeActivities(mergeInput, validation.activity).activity;
+              await store.updateProvenance(provenance.id, { ...openAgendaKeyUpdates.get(provenanceMapKey(metadata.sourceRecordId, metadata.sourceOccurrenceKey)), last_seen_at: startedAt, active: true, last_seen_run_id: sourceRun.id, payload_hash: hash, source_payload: metadata.sourcePayload });
               await store.upsertExternalIds(existing.id, source.id, validation.activity.externalIds);
               const updated = await store.updateActivity(existing.id, activityToRow(merged, existing.record_status === "stale" ? await reactivatedStatus(existing.id, { validation, existing, provenanceId: provenance.id, connectorType: source.connector_type }) : existing.record_status));
-              activityMap.set(existing.id, { ...existing, ...updated });
+              const refreshedProvenances = isOpenAgenda ? (existing.provenances || []).map(p => p.id === provenance.id ? {
+                ...p, ...openAgendaKeyUpdates.get(provenanceMapKey(metadata.sourceRecordId, metadata.sourceOccurrenceKey)),
+                source_payload: metadata.sourcePayload, payload_hash: hash
+              } : p) : existing.provenances;
+              activityMap.set(existing.id, isOpenAgenda ? { ...existing, ...updated, provenances: refreshedProvenances,
+                external_ids: unionExternalIds(existing.external_ids, validation.activity.externalIds) } : { ...existing, ...updated });
               // Contenu fusionné + externalIds de CETTE occurrence upsertés ci-dessus : tient
               // candidateIndex à jour pour les mêmes raisons que la réactivation ci-dessus
               // (provenances inchangées : même provenance, seul son contenu/hash a changé).
-              setCandidateIndexEntry({ ...existing, ...updated }, existing.provenances, unionExternalIds(existing.external_ids, validation.activity.externalIds));
+              setCandidateIndexEntry({ ...existing, ...updated }, refreshedProvenances, unionExternalIds(existing.external_ids, validation.activity.externalIds));
             }
             provenance = { ...provenance, payload_hash: hash, source_payload: metadata.sourcePayload };
             provenanceMap.set(provenanceMapKey(metadata.sourceRecordId, metadata.sourceOccurrenceKey), provenance);
@@ -641,7 +809,7 @@ async function persistSortirIngestionUnlocked({ sources, store, now = new Date()
       }
     }
     if (sourceStatus === "completed" && reconcileDisappearances) {
-      try { await store.applyDisappearances({ sourceId: source.id, sourceRunId: sourceRun.id, cutoff: new Date(now.getTime() - staleAfterMs).toISOString() }); }
+      try { await (['openagenda_json','openagenda_ical'].includes(descriptor.connectorType) ? store.applyOpenAgendaDisappearances : store.applyDisappearances).call(store, { sourceId: source.id, sourceRunId: sourceRun.id, cutoff: new Date(now.getTime() - staleAfterMs).toISOString() }); }
       catch (error) { sourceStatus = "partial"; errors.push(`disparitions: ${errorText(error)}`); }
     }
     await store.updateSourceRun(sourceRun.id, { status: sourceStatus, collected_count: counts.collected, valid_count: counts.VALID, needs_review_count: counts.NEEDS_REVIEW, invalid_count: counts.INVALID, error: errors.length ? errors.join("; ") : null, finished_at: startedAt });
@@ -705,6 +873,45 @@ function createSupabaseSortirStore(client) {
   const one = async (query) => { const { data, error } = await query; if (error) throw new Error(error.message); return data; };
   return {
     candidateCacheNamespace: client,
+    async getOpenAgendaBatch(request) {
+      const {data,error}=await client.rpc('sortir_openagenda_prepare',{p_batch:request});
+      if(error)throw Object.assign(new Error(error.message),{code:error.code});
+      return data;
+    },
+    async loadOpenAgendaContext({ sourceId, occurrenceKey, timingIds, at }) {
+      const { data, error } = await client.rpc('sortir_openagenda_context', { p_source_id: sourceId, p_occurrence_key: occurrenceKey, p_timing_ids: timingIds, p_at: at });
+      if (error) throw Object.assign(new Error(error.message), { code: error.code });
+      return data;
+    },
+    async commitOpenAgendaOccurrence(request) {
+      // Reconcile exact atomic receipts before the lifecycle can mark a durable uncertainty.
+      // Never retry a different intention after a transport failure.
+      let uncertain=false;
+      for(let attempt=0;;attempt++){
+        let data,error;
+        try {({data,error}=await client.rpc('sortir_openagenda_commit',{p_request:request}));}
+        catch(failure){error=failure;}
+        if(!error&&request.version==='openagenda-atomic-batch-v1'&&(!Array.isArray(data?.results)||data.results.length!==request.requests.length))error={message:'OPENAGENDA_BATCH_RESPONSE_UNCERTAIN: network response missing confirmed receipts',code:'FETCH_ERROR'};
+        if(!error)return data;
+        const retry=['ECONNRESET','ETIMEDOUT','FETCH_ERROR'].includes(error.code)||require('./scheduler-cycle-status').isTransientStoreError(error);
+        const sqlRollback=/^[0-9A-Z]{5}$/.test(error.code||'')&&!String(error.code).startsWith('08');
+        uncertain ||= retry&&!sqlRollback;
+        if(uncertain){
+          if(attempt<2)continue;
+          throw Object.assign(new Error('OPENAGENDA_ATOMIC_RECEIPT_UNCONFIRMED: network uncertainty persists'),{code:'FETCH_ERROR',replayExhausted:true,cause:error});
+        }
+        if(error.code!=='40001'&&retry&&attempt<2)continue;
+        throw Object.assign(new Error(error.message),{code:error.code,replayExhausted:retry,httpStatus:error.httpStatus??error.status});
+      }
+    },
+    async applyOpenAgendaDisappearances({ sourceId, sourceRunId, cutoff }) {
+      for(let attempt=0;;attempt++){
+        const {error}=await client.rpc('sortir_openagenda_disappearances',{p_source_id:sourceId,p_run_id:sourceRunId,p_cutoff:cutoff});
+        if(!error)return;
+        if(!['55P03','40P01'].includes(error.code)||attempt>=8)throw Object.assign(new Error(error.message),{code:error.code});
+        await new Promise(resolve=>setTimeout(resolve,Math.min(1000,100*2**attempt)));
+      }
+    },
     async ensureSource(source) { return one(client.from("sortir_sources").upsert({ key: source.key, connector_type: source.connectorType, base_url: source.baseUrl || null, enabled: true, updated_at: new Date().toISOString() }, { onConflict: "key" }).select().single()); },
     // État mutable minimal pour la reprise de pagination (ex. DATAtourisme, voir
     // sortir-auto-ingest.js) -- n'a aucun rôle dans persistSortirIngestionUnlocked, jamais lu ni
@@ -727,6 +934,29 @@ function createSupabaseSortirStore(client) {
       const rows = [];
       for (const chunk of chunkIds(keys, OCCURRENCE_KEY_CHUNK_SIZE)) rows.push(...await one(client.from("sortir_provenances").select("*").eq("source_id", sourceId).in("source_occurrence_key", chunk)));
       return rows;
+    },
+    async findOpenAgendaTimingProvenances(sourceId, timingIds, eventIds = []) {
+      const result = new Map();
+      for (const ids of chunkIds([...new Set(timingIds)], OCCURRENCE_KEY_CHUNK_SIZE)) {
+        let query = client.from('sortir_external_ids').select('activity_id,value')
+          .eq('source_id', sourceId).eq('system', 'openagenda-timing').in('value', ids).limit(1001);
+        if (typeof query.abortSignal === 'function') query = query.abortSignal(AbortSignal.timeout(10000));
+        const rows = await one(query);
+        if (rows.length >= 1001) throw new Error('OPENAGENDA_IDENTITY_CONFLICT: lecture timing tronquée');
+        for (const activity of await this.getActivitiesBatch(rows.map(r => r.activity_id))) {
+          const knownEvents = openAgendaEventIds(rowToActivity(activity));
+          if (eventIds.length && knownEvents.size && !eventIds.some(id => knownEvents.has(id))) continue;
+          for (const p of activity.provenances || []) {
+            if (p.source_id !== sourceId) continue;
+            // Aggregated external IDs without their source witness are not assignable.
+            const code = p.source_payload?.timing?.id;
+            if (code && ids.includes(String(code))) result.set(p.id, p);
+            else if (rows.some(r => r.activity_id === activity.id) && !p.source_payload?.timing)
+              throw new Error('OPENAGENDA_IDENTITY_UNPROVEN: code agrégé sans correspondance source');
+          }
+        }
+      }
+      return [...result.values()];
     },
     async relocateDatatourismeOccurrenceExternalIds({ sourceId, fromActivityId, toActivityId, values }) {
       if (fromActivityId === toActivityId) return [];
@@ -959,4 +1189,4 @@ function createDefaultSupabaseStore() {
   return createSupabaseSortirStore(createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } }));
 }
 
-module.exports = { reconcileDatatourismeRefusals, DEFAULT_STALE_AFTER_MS, DISAPPEARANCE_CHUNK_SIZE, PRELOAD_CHUNK_SIZE, UUID_FILTER_CHUNK_SIZE, OCCURRENCE_KEY_CHUNK_SIZE, CANDIDATE_RANGE_PAGE_SIZE, chunkIds, provenanceMapKey, unionExternalIds, stableJson, payloadHash, sanitizeSourcePayload, canonicalActivityPayload, activityToRow, rowToActivity, persistSortirIngestion, mergeStoredActivities, createSupabaseSortirStore, createDefaultSupabaseStore };
+module.exports = { openAgendaKnownInput, reconcileDatatourismeRefusals, DEFAULT_STALE_AFTER_MS, DISAPPEARANCE_CHUNK_SIZE, PRELOAD_CHUNK_SIZE, UUID_FILTER_CHUNK_SIZE, OCCURRENCE_KEY_CHUNK_SIZE, CANDIDATE_RANGE_PAGE_SIZE, chunkIds, provenanceMapKey, unionExternalIds, stableJson, payloadHash, sanitizeSourcePayload, canonicalActivityPayload, activityToRow, rowToActivity, persistSortirIngestion, mergeStoredActivities, createSupabaseSortirStore, createDefaultSupabaseStore };

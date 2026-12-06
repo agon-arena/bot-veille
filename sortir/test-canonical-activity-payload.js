@@ -109,7 +109,7 @@ function baseActivity(overrides = {}) {
   function sourceDescriptor(results) { return { key: "oa-1", connectorType: "openagenda_json", baseUrl: "https://oa.example/api", results }; }
 
   await test("ancien hash — provenance seedée avec le hash compact AVANT ce correctif, premier passage sans doublon", async () => {
-    const db = new MemoryStore();
+    require('./test-helpers/atomic-fixture').atomicFixture(MemoryStore); const db = new MemoryStore();
     const activity = baseActivity();
     const source = await db.ensureSource({ key: "oa-1", connectorType: "openagenda_json", baseUrl: "https://oa.example/api" });
     const seededActivity = await db.createActivity({ title: activity.title, description: activity.description, starts_at: activity.startsAt, ends_at: activity.endsAt, timezone: activity.timezone, lifecycle_status: activity.lifecycleStatus, location_type: activity.locationType, venue_name: activity.venueName, address: activity.address, postal_code: activity.postalCode, city: activity.city, country: activity.country, latitude: activity.latitude, longitude: activity.longitude, online_url: activity.onlineUrl, booking_url: activity.bookingUrl, admission_type: activity.admissionType, organizers: activity.organizers, category: activity.category, subcategory: activity.subcategory, tags: activity.tags, image_url: activity.imageUrl, confidence: activity.confidence, field_confidence: activity.fieldConfidence, evidence: activity.evidence, record_status: "active" });

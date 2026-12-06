@@ -113,13 +113,13 @@ class FakeSupabaseClient {
   }
 
   await test("B — une activité déjà \"merged\" n'est jamais proposée comme candidate, même identité + créneau compatibles", async () => {
-    const store = new MemoryStore();
+    require('./test-helpers/atomic-fixture').atomicFixture(MemoryStore); const store = new MemoryStore();
     const source = await store.ensureSource({ key: "oa", connectorType: "openagenda_json", baseUrl: "https://oa.example/api" });
     // Activité canonique (le "survivant") et une activité déjà fusionnée dans celle-ci (déjà
     // "merged" avant même ce lot -- simule l'état après une fusion antérieure, réelle ou issue
     // d'une course gagnée/perdue).
     const canonical = await store.createActivity({ title: "Festival des Lumières", starts_at: "2026-11-10T18:00:00.000Z", ends_at: "2026-11-10T20:00:00.000Z", timezone: "Europe/Paris", lifecycle_status: "scheduled", location_type: "physical", venue_name: "Place du marché", address: null, postal_code: null, city: "Senlis", country: "FR", latitude: 49.2, longitude: 2.58, online_url: null, booking_url: null, admission_type: "unknown", organizers: [], category: null, subcategory: null, tags: [], image_url: null, confidence: 0.9, field_confidence: {}, evidence: [], record_status: "active" });
-    const alreadyMerged = await store.createActivity({ title: "Festival des Lumières", starts_at: "2026-11-10T18:05:00.000Z", ends_at: "2026-11-10T20:05:00.000Z", timezone: "Europe/Paris", lifecycle_status: "scheduled", location_type: "physical", venue_name: "Place du marché", address: null, postal_code: null, city: "Senlis", country: "FR", latitude: 49.2, longitude: 2.58, online_url: null, booking_url: null, admission_type: "unknown", organizers: [], category: null, subcategory: null, tags: [], image_url: null, confidence: 0.9, field_confidence: {}, evidence: [], record_status: "merged", merged_into_id: canonical.id });
+    const alreadyMerged = await store.createActivity({ title: "Festival des Lumières", starts_at: "2026-11-10T18:00:00.000Z", ends_at: "2026-11-10T20:00:00.000Z", timezone: "Europe/Paris", lifecycle_status: "scheduled", location_type: "physical", venue_name: "Place du marché", address: null, postal_code: null, city: "Senlis", country: "FR", latitude: 49.2, longitude: 2.58, online_url: null, booking_url: null, admission_type: "unknown", organizers: [], category: null, subcategory: null, tags: [], image_url: null, confidence: 0.9, field_confidence: {}, evidence: [], record_status: "merged", merged_into_id: canonical.id });
     // provenanceCompatible() exige une ligne sortir_provenances des DEUX côtés (sourceUrl) :
     // sans elle, compatibleExternalId serait structurellement faux quel que soit l'externalId
     // partagé -- ne pas en ajouter ferait échouer ce test pour une raison étrangère à ce qu'il
@@ -130,16 +130,19 @@ class FakeSupabaseClient {
     // compatibilité de provenance : si elle était malgré tout proposée comme candidate,
     // compareActivities la MATCHerait aussi (même identité) -- ce test vérifie qu'elle n'est
     // simplement jamais dans la liste des candidats (filtrée par record_status).
-    store.provenances.push({ id: store.id("prov"), activity_id: alreadyMerged.id, source_id: source.id, source_record_id: "existing-merged", source_occurrence_key: "existing-merged@2026-11-10T18:05:00.000Z", original_event_url: "https://oa.example/e/existing-merged", payload_hash: "hash-merged", source_payload: {}, last_seen_at: "2026-11-24T00:00:00.000Z", active: true });
+    store.provenances.push({ id: store.id("prov"), activity_id: alreadyMerged.id, source_id: source.id, source_record_id: "existing-merged", source_occurrence_key: "existing-merged@2026-11-10T18:00:00.000Z", original_event_url: "https://oa.example/e/existing-merged", payload_hash: "hash-merged", source_payload: {}, last_seen_at: "2026-11-24T00:00:00.000Z", active: true });
     store.externalIds.push({ activity_id: alreadyMerged.id, source_id: source.id, system: "openagenda-event", value: "festival-lumieres" });
 
     const newOccurrence = item(a({
-      title: "Festival des Lumières", startsAt: "2026-11-10T18:10:00.000Z", endsAt: "2026-11-10T20:10:00.000Z",
+      title: "Festival des Lumières", startsAt: "2026-11-10T18:00:00.000Z", endsAt: "2026-11-10T20:00:00.000Z",
       city: "Senlis", venueName: "Place du marché", latitude: 49.2, longitude: 2.58,
       provenances: [{ sourceType: "api", sourceName: "oa", sourceUrl: "https://oa.example/api", originalEventUrl: "https://oa.example/e/nouvelle", externalId: "festival-lumieres", fetchedAt: "2026-11-25T00:00:00.000Z" }],
       externalIds: [{ system: "openagenda-event", value: "festival-lumieres" }]
     }), "nouvelle-occurrence");
 
+    // Strict occurrence identity: both candidates use exactly the same interval.
+    // Put merged first so an accidental eligibility regression cannot pass by order.
+    store.activities.reverse();
     const result = await persistSortirIngestion({ store, sources: [sourceDescriptor("oa", "https://oa.example/api", "openagenda_json", [newOccurrence])], now: new Date("2026-11-25T00:00:00.000Z") });
     assert.strictEqual(result.status, "completed");
     assert.strictEqual(result.stats.merged, 1, "doit matcher le CANONIQUE (seul candidat valide), jamais l'activité déjà merged");
