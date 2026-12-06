@@ -13,6 +13,7 @@ function assertOpenAgendaAtomicCode() {
 }
 // Délai SQL (57014) dépassé pendant sortir_openagenda_prepare : lecture pure, aucune écriture pour ce
 // groupe. Marqué pour permettre un rejeu en deux moitiés ; le commit n'est jamais concerné.
+const OPENAGENDA_PREPARE_TIMEOUT_BUDGET = 6;
 function prepareTimeoutTagged(store) {
   return {
     async getOpenAgendaBatch(request) {
@@ -377,16 +378,23 @@ async function persistSortirIngestionUnlocked({ sources, store, now = new Date()
         for(const row of await store.findOpenAgendaKnownOccurrences(source.id,entries.map(e=>e.metadata.sourceOccurrenceKey)))knownSet.add(occurrenceIdentity(row.recordId,row.occurrenceKey));
       }
       const isKnown=e=>knownSet.has(occurrenceIdentity(e.metadata.sourceRecordId,e.metadata.sourceOccurrenceKey));
-      const persistSlice=async slice=>{
+      // Délais de préparation tolérés pour toute la source : au-delà, arrêt (ni boucle ni rafale).
+      let prepareTimeoutsLeft=OPENAGENDA_PREPARE_TIMEOUT_BUDGET;
+      const persistSlice=async(slice,retried=false)=>{
         try {
           return await require('./openagenda-transaction').persistPreparedBatch({store:prepareTimeoutTagged(store),source,sourceRunId:sourceRun.id,ingestionId:ingestion.id,entries:slice,startedAt,
             helpers:{rowToActivity,activityToRow,knownInput:openAgendaKnownInput,reactivationStatus,organizerWarningNonBlocking,quarantineSignal}});
         } catch(error){
           // Seul un délai dépassé pendant la PRÉPARATION (lecture pure, rien n'a été écrit pour ce
-          // groupe) autorise à rejouer en deux moitiés. Toute autre erreur garde sa sémantique.
-          if(!error?.openAgendaPrepareTimeout||slice.length<2)throw error;
-          const half=Math.ceil(slice.length/2),a=await persistSlice(slice.slice(0,half)),b=await persistSlice(slice.slice(half));
-          return {plans:[...a.plans,...b.plans]};
+          // groupe) autorise un nouvel essai, toujours séquentiel. Toute autre erreur garde sa sémantique.
+          if(!error?.openAgendaPrepareTimeout||--prepareTimeoutsLeft<0)throw error;
+          if(slice.length>=2){
+            const half=Math.ceil(slice.length/2),a=await persistSlice(slice.slice(0,half)),b=await persistSlice(slice.slice(half));
+            return {plans:[...a.plans,...b.plans]};
+          }
+          // Une seule occurrence : un unique rejeu (les pages lues par l'essai échoué sont en cache).
+          if(retried)throw error;
+          return persistSlice(slice,true);
         }
       };
       for(const slice of planOpenAgendaBatches(entries,isKnown)){

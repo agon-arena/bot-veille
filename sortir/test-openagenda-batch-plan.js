@@ -129,3 +129,22 @@ test("persistance : autre erreur de préparation non transformée en rejeu", asy
   assert.equal(log.prepares.length, 1);
   assert.equal(log.commits.length, 0);
 });
+
+test("persistance : une occurrence seule en délai → un unique rejeu séquentiel, puis commit unique", async () => {
+  const one = results([oaEvent(5, [timing("S1", "2026-12-12T10:00:00+01:00", "2026-12-12T12:00:00+01:00")])]);
+  let timeouts = 0;
+  const { db, log } = recordingStore({ failPrepare: () => (timeouts++ === 0 ? timeout() : null) });
+  const out = await ingest(db, one);
+  assert.equal(out.status, "completed");
+  assert.equal(log.prepares.length, 2, "un essai + un rejeu");
+  assert.deepEqual(log.prepares[0], log.prepares[1]);
+  assert.equal(log.commits.length, 1);
+});
+
+test("persistance : délais répétés → arrêt après le plafond, nombre d'appels borné, aucun commit", async () => {
+  const { db, log } = recordingStore({ failPrepare: () => timeout() });
+  const out = await ingest(db, sixNew());
+  assert.equal(out.status, "failed");
+  assert(log.prepares.length <= 7, `appels bornés (${log.prepares.length})`);
+  assert.equal(log.commits.length, 0);
+});
