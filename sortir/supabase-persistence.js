@@ -846,6 +846,18 @@ async function persistSortirIngestionUnlocked({ sources, store, now = new Date()
       try { await (['openagenda_json','openagenda_ical'].includes(descriptor.connectorType) ? store.applyOpenAgendaDisappearances : store.applyDisappearances).call(store, { sourceId: source.id, sourceRunId: sourceRun.id, cutoff: new Date(now.getTime() - staleAfterMs).toISOString() }); }
       catch (error) { sourceStatus = "partial"; errors.push(`disparitions: ${errorText(error)}`); }
     }
+    // Séances republiées par la source sous une nouvelle identité : rattachement strict (voir
+    // migrations/2026-12-06-sortir-reconcile-republished.sql), seulement après une lecture complète
+    // et ses disparitions. Sans paire éligible, aucun effet.
+    if (sourceStatus === "completed" && reconcileDisappearances && typeof store.reconcileRepublished === "function") {
+      try {
+        const reconciled = await store.reconcileRepublished(source.id);
+        counts.republicationsReconciled = reconciled?.reconciled || 0;
+        const ids = (reconciled?.pairs || []).flatMap(p => [p.kept, p.merged]);
+        for (const id of ids) candidateIndex.delete(id);
+        if (temporal && ids.length) candidateCache.invalidate(ids);
+      } catch (error) { sourceStatus = "partial"; errors.push(`séances republiées: ${errorText(error)}`); }
+    }
     await store.updateSourceRun(sourceRun.id, { status: sourceStatus, collected_count: counts.collected, valid_count: counts.VALID, needs_review_count: counts.NEEDS_REVIEW, invalid_count: counts.INVALID, error: errors.length ? errors.join("; ") : null, finished_at: startedAt });
     sourceOutcomes.push({ source: source.key, status: sourceStatus, counts, errors });
     } catch (error) {
@@ -936,6 +948,14 @@ function createSupabaseSortirStore(client) {
         }
         if(error.code!=='40001'&&retry&&attempt<2)continue;
         throw Object.assign(new Error(error.message),{code:error.code,replayExhausted:retry,httpStatus:error.httpStatus??error.status});
+      }
+    },
+    async reconcileRepublished(sourceId) {
+      for (let attempt = 0; ; attempt++) {
+        const { data, error } = await client.rpc('sortir_reconcile_republished', { p_source_id: sourceId });
+        if (!error) return data;
+        if (!['55P03', '40P01', '40001'].includes(error.code) || attempt >= 8) throw Object.assign(new Error(error.message), { code: error.code });
+        await new Promise(resolve => setTimeout(resolve, Math.min(1000, 100 * 2 ** attempt)));
       }
     },
     async applyOpenAgendaDisappearances({ sourceId, sourceRunId, cutoff }) {
